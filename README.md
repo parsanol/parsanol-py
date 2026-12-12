@@ -45,6 +45,34 @@ run = artifact.run_tests()                               # embedded tests replay
 On rejection, `parse` raises `ParseFailed` carrying the engine's failure
 wire (`offset`, ranked positions, expected set).
 
+### One-call parse + bind, the canonical gate, the writer, and the text export (engine >= 1.8.1/1.8.5)
+
+The engine owns the whole model surface — parse + bind in one call, the
+RFC 8785 canonical form of a value map, the reverse writer, and the
+normative grammar text — so no runtime ports any of them:
+
+```python
+bound = artifact.parse_and_bind("iso 12345", "identifier")  # the attribute map
+
+artifact.canonical_sha256(bound)   # the cross-runtime identity (RFC 8785 JCS)
+artifact.canonical_json(bound)     # its canonical JSON text
+artifact.render_templates(         # the reverse writer (GetPut)
+    bound,
+    {"identifier": "ISO {number}"},
+)
+artifact.export_text("abnf")       # the normative grammar document (>= 1.8.5)
+artifact.export_text("ebnf")       #   "abnf" (RFC 5234 + RFC 7405) or
+                                   #   "ebnf" (W3C XML notation); a construct
+                                   #   no dialect spells raises naming it
+```
+
+`parse_and_bind` pairs group instances position-aware and reads wire
+leaves exactly; `canonical_*` sort keys by UTF-16 code unit and spell
+floats the ECMAScript way (`-0.0` -> `0`) — the same sha every runtime
+reproduces. `render_templates` refuses (never silently drops) a value
+with no template or a template naming an absent field. Availability
+probes: `bind_available()`, `canonical_available()`.
+
 ### Packed artifacts (format v2, engine >= 1.7.0)
 
 The JSON artifact is the source of truth. The engine can also carry the
