@@ -278,6 +278,11 @@ class NativeContext:
     def render_templates(self, values_json: str, templates_json: str) -> str:
         return render_templates(values_json, templates_json, context=self)
 
+    # -- the normative text export (parsanol-rs#902) ----------------------
+
+    def export_text(self, envelope_json: str, format: str) -> str:
+        return export_text(envelope_json, format, context=self)
+
 
 def load() -> ctypes.CDLL:
     """Load the default engine once, preserving existing lookup behavior."""
@@ -801,5 +806,36 @@ def render_templates(values_json: str, templates_json: str, *,
     if not pointer:
         raise ParsanolError(
             _last_error(context=context) or "render unavailable"
+        )
+    return _take_owned(pointer, context=context)
+
+
+# The normative text export (parsanol-rs#902): the ABNF/EBNF rendering is the
+# engine's, so no runtime ports it. An artifact envelope crosses as JSON text
+# and the grammar document comes back.
+
+
+def export_text(envelope_json: str, format: str, *,
+                context: NativeContext | None = None) -> str:
+    """Render an artifact envelope (JSON text) as normative grammar text:
+    `format` is "abnf" (RFC 5234 with RFC 7405 strings) or "ebnf" (the W3C
+    XML notation) -- the document published beside the artifact, carrying
+    its "##" doc comments and a header pinning the artifact checksum. A pure
+    function of the envelope as given. Raises ParsanolError on an unknown
+    format or a construct no dialect spells: the construct is named, never
+    silently dropped."""
+    lib = context.load() if context is not None else load()
+    if not hasattr(lib, "parsanol_parg_export_text"):
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_parg_export_text "
+            "(requires parsanol >= 1.8.5)"
+        )
+    export = lib.parsanol_parg_export_text
+    export.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    export.restype = ctypes.c_void_p
+    pointer = export(envelope_json.encode("utf-8"), format.encode("utf-8"))
+    if not pointer:
+        raise ParsanolError(
+            _last_error(context=context) or "text export unavailable"
         )
     return _take_owned(pointer, context=context)

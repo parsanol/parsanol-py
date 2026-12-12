@@ -1,0 +1,18 @@
+## The golden export fixture: docs, classes, fold, bounded and
+## open repetitions, an optional, a choice, and a skip declaration.
+grammar GoldenExport version "2.3.1" edition "v2" {
+  ## ws = whitespace between tokens.
+  ws = 1*( %x20 / %x09 )
+  ## word = lowercase letters and digits, at least two.
+  word = 2*( %x61-7A / %x30-39 )
+  ## item = a word or a quoted span.
+  item = word / %x22 *%x20-21 %x22
+  ## mode = the case-insensitive keyword, one of off/on.
+  mode = %i"on" / %i"off"
+  ## row = items joined by commas, optionally followed by a bang.
+  row = item *( "," item ) [ "!" ] mode
+
+  skip = ws
+
+  entry row: row
+}

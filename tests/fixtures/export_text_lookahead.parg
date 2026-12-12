@@ -1,0 +1,4 @@
+grammar P version "1.0.0" edition "v2" {
+  x = &"ab" "cd"
+  entry main: x
+}

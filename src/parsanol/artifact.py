@@ -469,6 +469,23 @@ class PargArtifact:
             json.dumps(templates, ensure_ascii=False),
         )
 
+    # -- the normative text export (parsanol-rs#902) --------------------------
+
+    def export_text(self, format: str) -> str:
+        """Render the artifact as normative grammar text: `format` is
+        "abnf" (RFC 5234 with RFC 7405 %i/%s strings) or "ebnf" (the W3C
+        XML notation) — the document published beside the artifact,
+        carrying its "##" doc comments and a header pinning the artifact
+        checksum. A pure function of the envelope: the same artifact bytes
+        render byte-identical text, a packed load included. Rust is the
+        authoritative rendering — the Python runtime inherits it through
+        the C ABI; a construct no dialect spells raises ParsanolError
+        naming it, never silently dropped.
+        """
+        if format not in ("abnf", "ebnf"):
+            raise ValueError("format must be 'abnf' or 'ebnf'")
+        return _ffi.export_text(self._envelope_text(), format)
+
     # -- embedded tests ------------------------------------------------------
 
     def run_tests(self, entry: str | None = None) -> TestRun:
