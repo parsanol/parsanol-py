@@ -270,6 +270,13 @@ class NativeContext:
     def artifact_parse_and_bind(self, artifact_handle: int, entry: str | None, input_text: str) -> dict:
         return artifact_parse_and_bind(artifact_handle, entry, input_text, context=self)
 
+    def artifact_parse_with_compatibility(self, artifact_handle: int, entry: str | None,
+                                          input_text: str, compatibility: str) -> dict:
+        return artifact_parse_with_compatibility(artifact_handle, entry, input_text, compatibility, context=self)
+
+    def artifact_parse_recovering(self, artifact_handle: int, entry: str | None, input_text: str) -> dict:
+        return artifact_parse_recovering(artifact_handle, entry, input_text, context=self)
+
     # -- the canonical gate and the reverse writer (>= 1.8.1) -----------
 
     def canonical_available(self) -> bool:
@@ -480,6 +487,56 @@ def artifact_parse_and_bind(artifact_handle: int, entry: str | None, input_text:
     )
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "parse and bind unavailable")
+    result = json.loads(_take_owned(pointer, context=context))
+    return result if isinstance(result, dict) else {}
+
+
+def artifact_parse_with_compatibility(artifact_handle: int, entry: str | None,
+                                      input_text: str, compatibility: str, *,
+                                      context: NativeContext | None = None) -> dict:
+    """The strict/parslet compatibility envelope against a loaded native
+    artifact handle (engine >= 1.8.6): skips per-call envelope decode."""
+    lib = context.load() if context is not None else load()
+    if not hasattr(lib, "parsanol_parg_artifact_parse_with_compatibility"):
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_parg_artifact_parse_with_compatibility "
+            "(requires parsanol >= 1.8.6)"
+        )
+    parse = lib.parsanol_parg_artifact_parse_with_compatibility
+    parse.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+    parse.restype = ctypes.c_void_p
+    pointer = parse(
+        ctypes.c_void_p(artifact_handle),
+        (entry.encode("utf-8") if entry is not None else None),
+        input_text.encode("utf-8"),
+        compatibility.encode("utf-8"),
+    )
+    if not pointer:
+        raise ParsanolError(_last_error(context=context) or "compatibility parse unavailable")
+    result = json.loads(_take_owned(pointer, context=context))
+    return result if isinstance(result, dict) else {}
+
+
+def artifact_parse_recovering(artifact_handle: int, entry: str | None, input_text: str, *,
+                              context: NativeContext | None = None) -> dict:
+    """The best-effort recovery envelope against a loaded native artifact
+    handle (engine >= 1.8.6): skips per-call envelope decode."""
+    lib = context.load() if context is not None else load()
+    if not hasattr(lib, "parsanol_parg_artifact_parse_recovering"):
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_parg_artifact_parse_recovering "
+            "(requires parsanol >= 1.8.6)"
+        )
+    parse = lib.parsanol_parg_artifact_parse_recovering
+    parse.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    parse.restype = ctypes.c_void_p
+    pointer = parse(
+        ctypes.c_void_p(artifact_handle),
+        (entry.encode("utf-8") if entry is not None else None),
+        input_text.encode("utf-8"),
+    )
+    if not pointer:
+        raise ParsanolError(_last_error(context=context) or "recovery envelope unavailable")
     result = json.loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
