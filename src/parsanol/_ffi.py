@@ -264,6 +264,12 @@ class NativeContext:
     def parse_and_bind(self, envelope_json: str, entry: str | None, input_text: str) -> dict:
         return parse_and_bind(envelope_json, entry, input_text, context=self)
 
+    def artifact_parse_and_bind_available(self) -> bool:
+        return artifact_parse_and_bind_available(context=self)
+
+    def artifact_parse_and_bind(self, artifact_handle: int, entry: str | None, input_text: str) -> dict:
+        return artifact_parse_and_bind(artifact_handle, entry, input_text, context=self)
+
     # -- the canonical gate and the reverse writer (>= 1.8.1) -----------
 
     def canonical_available(self) -> bool:
@@ -438,6 +444,37 @@ def parse_and_bind(envelope_json: str, entry: str | None, input_text: str, *,
     parse.restype = ctypes.c_void_p
     pointer = parse(
         envelope_json.encode("utf-8"),
+        (entry.encode("utf-8") if entry is not None else None),
+        input_text.encode("utf-8"),
+    )
+    if not pointer:
+        raise ParsanolError(_last_error(context=context) or "parse and bind unavailable")
+    result = json.loads(_take_owned(pointer, context=context))
+    return result if isinstance(result, dict) else {}
+
+
+def artifact_parse_and_bind_available(*, context: NativeContext | None = None) -> bool:
+    """Whether the loaded cdylib exports the handle-based parse+bind ABI
+    (parsanol_parg_artifact_parse_and_bind, engine >= 1.8.0)."""
+    lib = context.load() if context is not None else load()
+    return hasattr(lib, "parsanol_parg_artifact_parse_and_bind")
+
+
+def artifact_parse_and_bind(artifact_handle: int, entry: str | None, input_text: str, *,
+                            context: NativeContext | None = None) -> dict:
+    """Parse `input_text` and apply the entry's bindings against a loaded
+    native artifact handle — skips whole-envelope JSON materialization,
+    JSON re-decode, and SHA-256 re-verification on every call."""
+    lib = context.load() if context is not None else load()
+    if not hasattr(lib, "parsanol_parg_artifact_parse_and_bind"):
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_parg_artifact_parse_and_bind"
+        )
+    parse = lib.parsanol_parg_artifact_parse_and_bind
+    parse.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    parse.restype = ctypes.c_void_p
+    pointer = parse(
+        ctypes.c_void_p(artifact_handle),
         (entry.encode("utf-8") if entry is not None else None),
         input_text.encode("utf-8"),
     )
