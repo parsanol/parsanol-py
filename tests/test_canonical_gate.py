@@ -303,9 +303,13 @@ def test_parse_and_bind_uses_the_packed_handle_directly():
     assert packed.is_packed
     bound = packed.parse_and_bind(INI_INPUT, "main")
     assert bound == INI_VALUES
-    # The packed handle itself served the call; no JSON-load handle exists.
+    # The packed handle served the call directly: neither whole-envelope
+    # JSON text nor a second bind handle was created.
+    assert packed._text is None
     assert packed._bind_handle is None
     packed.close()
+    with pytest.raises(ParsanolError, match="closed"):
+        packed.parse_and_bind(INI_INPUT, "main")
 
 
 def test_parse_and_bind_on_a_json_load_creates_one_bind_handle():
