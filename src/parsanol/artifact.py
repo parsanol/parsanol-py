@@ -368,11 +368,22 @@ class PargArtifact:
         """Explicit strict/Parslet shape; existing parse() remains strict.
 
         Parslet mode selects legacy memo ordering and causal rejected-subtree
-        diagnostics, without fabricating recovery captures.
+        diagnostics, without fabricating recovery captures. Uses the loaded
+        native artifact handle when available (engine >= 1.8.6), skipping
+        per-call envelope re-decode.
         """
         resolved, _ = self._entry(entry)
-        result = self._native.parse_with_compatibility(
-            self._envelope_text(), resolved, input_text, compatibility)
+        handle = (
+            self._artifact_bind_handle()
+            if hasattr(self._native.load(), "parsanol_parg_artifact_parse_with_compatibility")
+            else None
+        )
+        if handle is not None:
+            result = self._native.artifact_parse_with_compatibility(
+                handle, resolved, input_text, compatibility)
+        else:
+            result = self._native.parse_with_compatibility(
+                self._envelope_text(), resolved, input_text, compatibility)
         if not result["ok"]:
             if result["error"].get("category") in ("recursion_limit", "call_depth_limit"):
                 raise _ffi.NativeResourceError(result["error"])
@@ -394,9 +405,18 @@ class PargArtifact:
         success; `{ok: false, partial, error, resyncs, captures,
         consumed_upto}` on failure — the same envelope every other runtime
         returns, declared resync spans included. The envelope is
-        checksum-verified engine-side. Requires parsanol >= 0.18.19."""
-        self._entry(entry)  # entry validation before the FFI call
-        return self._native.parse_recovering(self._envelope_text(), entry, input_text)
+        checksum-verified engine-side. Requires parsanol >= 0.18.19. Uses
+        the loaded native artifact handle when available (engine >= 1.8.6),
+        skipping per-call envelope re-decode."""
+        name, _ = self._entry(entry)  # entry validation before the FFI call
+        handle = (
+            self._artifact_bind_handle()
+            if hasattr(self._native.load(), "parsanol_parg_artifact_parse_recovering")
+            else None
+        )
+        if handle is not None:
+            return self._native.artifact_parse_recovering(handle, name, input_text)
+        return self._native.parse_recovering(self._envelope_text(), name, input_text)
 
     # -- constrained-decoding export ------------------------------------------
 
