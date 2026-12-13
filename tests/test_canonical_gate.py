@@ -290,3 +290,51 @@ def test_artifact_canonical_and_writer_doors():
     assert rendered == INI_CANONICAL_PUT
     again = artifact.parse_and_bind(rendered, "main")
     assert artifact.canonical_sha256(again) == INI_CANONICAL_SHA256
+
+
+def test_parse_and_bind_uses_the_packed_handle_directly():
+    """A packed load binds through the handle door: no whole-envelope
+    materialization, no per-call re-decode — and its bound map is the
+    text door's."""
+    artifact = PargArtifact(FIXTURE.read_text(encoding="utf-8"))
+    packed = PargArtifact.from_bytes(artifact.to_bytes())
+    if not packed.bind_available():
+        pytest.skip("the loaded libparsanol lacks parse_and_bind")
+    assert packed.is_packed
+    bound = packed.parse_and_bind(INI_INPUT, "main")
+    assert bound == INI_VALUES
+    # The packed handle itself served the call; no JSON-load handle exists.
+    assert packed._bind_handle is None
+    packed.close()
+
+
+def test_parse_and_bind_on_a_json_load_creates_one_bind_handle():
+    """A JSON load lazily loads one native artifact handle and reuses it:
+    the bound map matches, the handle is cached, and close() releases it."""
+    artifact = PargArtifact(FIXTURE.read_text(encoding="utf-8"))
+    if not artifact.bind_available():
+        pytest.skip("the loaded libparsanol lacks parse_and_bind")
+    if not artifact.canonical_available():
+        pytest.skip("engine too old for the handle door probing")
+    first = artifact.parse_and_bind(INI_INPUT, "main")
+    second = artifact.parse_and_bind(INI_INPUT, "main")
+    assert first == second == INI_VALUES
+    assert artifact._bind_handle is not None
+    handle_before_close = artifact._bind_handle
+    artifact.close()
+    assert artifact._bind_handle is None
+    assert artifact._bind_handle != handle_before_close or handle_before_close is None
+
+
+def test_parse_and_bind_handle_door_matches_the_text_door_byte_for_byte():
+    """The handle door and the text door answer identically on the same
+    artifact, entry, and input — the engine's pairing is one function of
+    the artifact, not of the door."""
+    artifact = PargArtifact(FIXTURE.read_text(encoding="utf-8"))
+    if not artifact.bind_available():
+        pytest.skip("the loaded libparsanol lacks parse_and_bind")
+    via_method = artifact.parse_and_bind(INI_INPUT, "main")
+    via_text = _ffi.parse_and_bind(
+        artifact.envelope_text, "main", INI_INPUT
+    )
+    assert via_method == via_text == INI_VALUES
