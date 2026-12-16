@@ -36,6 +36,53 @@ def test_import_pulls_neither_dataclasses_nor_openssl():
     assert imported_after('pass') == []
 
 
+def test_import_pulls_neither_typing_nor_threading_nor_lazy_modules():
+    # parsanol#974: `typing` (+1.2 ms) and `threading` (+0.5 ms) left the
+    # import leg, the modules no load path reads stay lazy, and the JSON
+    # envelope is decoded through the `_json` C scanner (`_json_lite`), so
+    # the `json` package (and `re`, ~4 ms on a cold 3.10 interpreter) is
+    # not imported by the load lane either.
+    probe = (
+        "import sys, parsanol\n"
+        "print('|'.join(m for m in ('typing', 'threading', 'json',"
+        " 'parsanol.bindings_artifact', 'parsanol.canonical_gate',"
+        " 'parsanol.writer') if m in sys.modules))\n"
+    )
+    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == ''
+
+
+def test_the_lazy_exports_resolve_on_first_read():
+    from parsanol import (
+        BINDING_TARGETS,
+        BINDINGS_ARTIFACT_KIND,
+        BindingsArtifact,
+        BindingsArtifactError,
+        SUPPORTED_BINDING_VERSION,
+        bindings_envelope,
+        canonical_json_rfc8785,
+        canonical_sha256,
+        render_templates,
+    )
+
+    assert BINDING_TARGETS and BINDINGS_ARTIFACT_KIND and SUPPORTED_BINDING_VERSION
+    assert callable(bindings_envelope) and callable(canonical_sha256)
+    assert callable(canonical_json_rfc8785) and callable(render_templates)
+    assert issubclass(BindingsArtifactError, ValueError) and isinstance(BindingsArtifact, type)
+
+
+def test_the_json_lite_reader_matches_stdlib_and_falls_back_on_malformed():
+    from parsanol import _json_lite
+
+    value = {"a": [1, 2.5, "é😀\n\t\"\\", None, True, False], "b": {"c": -3, "d": []}}
+    for ascii_ in (True, False):
+        text = json.dumps(value, ensure_ascii=ascii_)
+        assert _json_lite.loads(text) == json.loads(text)
+    with pytest.raises(json.JSONDecodeError):
+        _json_lite.loads('{"a": }')
+
+
 def test_the_artifact_load_leg_never_loads_openssl():
     # The mirror's digest is CPython's builtin sha256 (`_sha2`/`_sha256`),
     # the backend hashlib itself falls back to without OpenSSL: the load

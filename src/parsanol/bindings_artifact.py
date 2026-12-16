@@ -15,7 +15,7 @@ re-verifies the pairing.
 
 from __future__ import annotations
 
-import json
+from ._json_lite import loads
 
 from .canonical import checksum_hex
 from .bindings import Bindings
@@ -71,7 +71,7 @@ class BindingsArtifact:
 
     @classmethod
     def from_json(cls, text: str, expected_target: str | None = None):
-        return cls(json.loads(text), expected_target)
+        return cls(loads(text), expected_target)
 
     def verify(self) -> None:
         payload = self.payload

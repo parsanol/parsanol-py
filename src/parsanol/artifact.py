@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
+import os
 
 from . import _ffi
 from .bindings import Bindings, canonical
 from .canonical import normalize_edition, verify_checksum
+from ._json_lite import dumps, loads
 
 
 def __getattr__(name: str):
@@ -64,7 +64,7 @@ class PargArtifact:
                  native_context: _ffi.NativeContext | None = None,
                  verify: str = "auto"):
         self._text = envelope_text
-        envelope = json.loads(envelope_text)
+        envelope = loads(envelope_text)
         if not self._engine_verified(envelope_text, library_path, native_context, verify):
             verify_checksum(envelope)
         context = self._resolve_context(library_path, native_context)
@@ -166,7 +166,7 @@ class PargArtifact:
         context = cls._resolve_context(library_path, native_context)
         handle = context.load_packed(bytes(data))
         try:
-            envelope = json.loads(context.packed_envelope_json(handle))
+            envelope = loads(context.packed_envelope_json(handle))
             artifact = cls.__new__(cls)
             artifact._text = None
             artifact._adopt(envelope, context, packed_handle=handle)
@@ -185,19 +185,34 @@ class PargArtifact:
         not older than the JSON, the packed file is what loads: a packed
         load is a fraction of the JSON load's cost. A stale sibling -- a
         JSON re-baked without packing -- is skipped, and so is a sibling
-        that does not open with the packed magic."""
-        source = Path(path)
-        data = source.read_bytes()
+        that does not open with the packed magic.
+
+        Path handling is plain `os` on purpose: `pathlib` costs ~2-3 ms
+        of CPU on a cold load leg (and its import was deferred here too).
+        """
+        source = os.fspath(path)
+        if isinstance(source, bytes):
+            source = os.fsdecode(source)
+        with open(source, "rb") as handle:
+            data = handle.read()
         if data.startswith(_ffi.PACKED_MAGIC):
             return cls.from_bytes(data, library_path=library_path,
                                   native_context=native_context)
-        if source.suffix.lower() == ".json":
-            sibling = source.with_suffix(".pargc")
-            if sibling.is_file() and sibling.stat().st_mtime >= source.stat().st_mtime:
-                packed = sibling.read_bytes()
-                if packed.startswith(_ffi.PACKED_MAGIC):
-                    return cls.from_bytes(packed, library_path=library_path,
-                                          native_context=native_context)
+        name = os.path.basename(source)
+        suffix = os.path.splitext(name)[1]
+        if suffix.lower() == ".json":
+            sibling = source[:-len(suffix)] + ".pargc"
+            packed = b""
+            try:
+                if (os.path.isfile(sibling)
+                        and os.stat(sibling).st_mtime >= os.stat(source).st_mtime):
+                    with open(sibling, "rb") as handle:
+                        packed = handle.read()
+            except OSError:
+                packed = b""
+            if packed.startswith(_ffi.PACKED_MAGIC):
+                return cls.from_bytes(packed, library_path=library_path,
+                                      native_context=native_context)
         return cls(data.decode("utf-8"), library_path=library_path,
                    native_context=native_context)
 
@@ -279,7 +294,7 @@ class PargArtifact:
             text = self._native.packed_envelope_json(self._packed_handle, whole=True)
             # Decode before publishing either: the whole tree, exactly as
             # a JSON load holds it.
-            self._whole = json.loads(text)
+            self._whole = loads(text)
             self._text = text
         return self._text
 
@@ -343,7 +358,7 @@ class PargArtifact:
         grammar = tree["entries"][name].get("grammar")
         if grammar is None:
             raise KeyError(f"entry {entry!r} has no portable grammar")
-        wire = json.dumps(grammar, separators=(",", ":"), sort_keys=True)
+        wire = dumps(grammar, separators=(",", ":"), sort_keys=True)
         self._grammar_wire[name] = wire
         return wire
 
@@ -445,7 +460,7 @@ class PargArtifact:
         lowering — the Python runtime inherits it through the C ABI.
         Requires parsanol >= 0.20.19 (check generate_available()).
         """
-        return _ffi.generate_grammar(self._envelope_text(), variant, json.dumps(bound))
+        return _ffi.generate_grammar(self._envelope_text(), variant, dumps(bound))
 
     # -- bindings through the engine (rs#911) ----------------------------------
 
@@ -499,13 +514,13 @@ class PargArtifact:
         """RFC 8785 (JCS) canonical JSON of a value tree — the engine's
         own canonicalizer (UTF-16 key order, ECMAScript float
         spelling). Requires parsanol >= 1.8.1."""
-        return self._native.canonical_json(json.dumps(value, ensure_ascii=False))
+        return self._native.canonical_json(dumps(value, ensure_ascii=False))
 
     def canonical_sha256(self, value) -> str:
         """The lowercase hex sha256 of canonical_json(value) — the
         cross-runtime identity every runtime reproduces for the same
         value map."""
-        return self._native.canonical_sha256(json.dumps(value, ensure_ascii=False))
+        return self._native.canonical_sha256(dumps(value, ensure_ascii=False))
 
     def render_templates(self, values: dict, templates: dict) -> str:
         """Render a value map through emission templates keyed by its
@@ -513,8 +528,8 @@ class PargArtifact:
         value with no template, or a template naming an absent field,
         raises rather than dropping it."""
         return self._native.render_templates(
-            json.dumps(values, ensure_ascii=False),
-            json.dumps(templates, ensure_ascii=False),
+            dumps(values, ensure_ascii=False),
+            dumps(templates, ensure_ascii=False),
         )
 
     # -- the normative text export (parsanol-rs#902) --------------------------

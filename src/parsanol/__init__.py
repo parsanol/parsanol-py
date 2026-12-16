@@ -6,17 +6,7 @@ C ABI (the same engine the Ruby, Rust, wasm, and TypeScript runtimes use).
 
 from .artifact import ParseFailed, PargArtifact, apply_bindings
 from .bindings import Bindings, BindingsError, canonical as canonical_value, collect_captures
-from .bindings_artifact import (
-    BINDING_TARGETS,
-    BINDINGS_ARTIFACT_KIND,
-    BindingsArtifact,
-    BindingsArtifactError,
-    SUPPORTED_BINDING_VERSION,
-    bindings_envelope,
-)
 from .canonical import canonical_json, checksum_hex, ruby_json_float, verify_checksum
-from .canonical_gate import canonical_json as canonical_json_rfc8785, canonical_sha256
-from .writer import render_templates
 from ._ffi import (
     NativeContext,
     ParsanolError,
@@ -28,6 +18,26 @@ from ._ffi import (
     generate_available,
     mask_available,
 )
+
+# Exports whose modules are not on the load leg: resolved on first read
+# (PEP 562), so `import parsanol; PargArtifact.from_path(...)` never
+# executes `bindings_artifact`, `canonical_gate`, or the `writer` module.
+_LAZY_EXPORTS = {
+    "BINDING_TARGETS": (".bindings_artifact", "BINDING_TARGETS"),
+    "BINDINGS_ARTIFACT_KIND": (".bindings_artifact", "BINDINGS_ARTIFACT_KIND"),
+    "BindingsArtifact": (".bindings_artifact", "BindingsArtifact"),
+    "BindingsArtifactError": (".bindings_artifact", "BindingsArtifactError"),
+    "SUPPORTED_BINDING_VERSION": (".bindings_artifact", "SUPPORTED_BINDING_VERSION"),
+    "bindings_envelope": (".bindings_artifact", "bindings_envelope"),
+    "canonical_json_rfc8785": (".canonical_gate", "canonical_json"),
+    "canonical_sha256": (".canonical_gate", "canonical_sha256"),
+    "render_templates": (".writer", "render_templates"),
+}
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
 
 def __getattr__(name: str):
     # `__version__` resolves lazily (PEP 562). The installed
@@ -53,6 +63,14 @@ def __getattr__(name: str):
         from .test_run import TestRun
 
         return TestRun
+    lazy = _LAZY_EXPORTS.get(name)
+    if lazy is not None:
+        module_name, attribute = lazy
+        value = getattr(
+            __import__(f"{__name__}{module_name}", fromlist=[attribute]), attribute
+        )
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

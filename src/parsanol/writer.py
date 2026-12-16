@@ -9,7 +9,7 @@ writing it would silently drop it.
 
 from __future__ import annotations
 
-import json
+from ._json_lite import dumps
 
 from . import _ffi
 
@@ -23,6 +23,6 @@ def render_templates(values, templates) -> str:
     silently.
     """
     return _ffi.render_templates(
-        json.dumps(values, ensure_ascii=False),
-        json.dumps(templates, ensure_ascii=False),
+        dumps(values, ensure_ascii=False),
+        dumps(templates, ensure_ascii=False),
     )
