@@ -10,12 +10,14 @@ characters, raw UTF-8 otherwise, and floats rendered with the B6 float form
 
 from __future__ import annotations
 
-import json
-import math
+from ._json_lite import loads
 
 
 def ruby_json_float(value: float) -> str:
     """B6 float form: shortest round-trip digits, Ruby JSON notation."""
+    # Deferred: `math` is not otherwise needed on the load leg.
+    import math
+
     if value == 0.0:
         return "-0.0" if math.copysign(1.0, value) < 0 else "0.0"
     sign = "-" if value < 0 else ""
@@ -115,7 +117,7 @@ def canonical_from_json_text(text: str):
     and `ruby_json_float` re-derives the digits, so plain parsing preserves
     the B6 form.
     """
-    return json.loads(text)
+    return loads(text)
 
 
 def _sha256_hex(data: bytes) -> str:

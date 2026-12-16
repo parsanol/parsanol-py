@@ -10,9 +10,21 @@ failure), `parsanol_parg_error` returns the failure wire as JSON, and
 from __future__ import annotations
 
 import ctypes
-import threading
-import json
 import os
+
+from ._json_lite import dumps, loads
+
+# Locks come from the builtin `_thread` module (already in the interpreter
+# at startup); importing `threading` costs ~0.5 ms of CPU on a cold load
+# leg. A non-CPython implementation without `_thread` falls back to it.
+try:
+    import _thread
+
+    _new_lock = _thread.allocate_lock
+except ImportError:  # pragma: no cover - non-CPython
+    import threading
+
+    _new_lock = threading.Lock
 
 _LIB_NAMES = (
     "libparsanol.dylib",
@@ -38,18 +50,17 @@ class NativeResourceError(ParsanolError):
 
 def _candidate_paths(library_path: str | Path | None = None) -> list[str]:
     # Deferred: pathlib (with importlib.util) cost ~3 ms of every cold
-    # import, paid only when the library actually loads.
-    from pathlib import Path
-
+    # import, paid only when the library actually loads. A plain
+    # os.path join keeps even that load leg free of pathlib.
     if library_path is not None:
         return [str(library_path)]
     candidates: list[str] = []
     env = os.environ.get("PARSANOL_CDYLIB")
     if env:
         candidates.append(env)
-    packaged = Path(__file__).resolve().parent / "lib"
+    packaged = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib")
     for name in _LIB_NAMES:
-        candidates.append(str(packaged / name))
+        candidates.append(os.path.join(packaged, name))
     for name in _LIB_NAMES:
         candidates.append(name)  # system loader search
     return candidates
@@ -148,7 +159,7 @@ class NativeContext:
         self._lib: ctypes.CDLL | None = None
         self._version: str | None = None
         self._grammar_handles: dict[str, int] = {}
-        self._handle_lock = threading.Lock()
+        self._handle_lock = _new_lock()
 
     def load(self) -> ctypes.CDLL:
         if self._lib is None:
@@ -332,7 +343,7 @@ def _take_owned(pointer: int | None, *, context: NativeContext | None = None):
 
 
 _grammar_handles: dict[str, int] = {}
-_grammar_lock = threading.Lock()
+_grammar_lock = _new_lock()
 
 
 def _prepared_grammar(grammar_json: str, lib: ctypes.CDLL, *,
@@ -369,7 +380,7 @@ def parse_shaped(grammar_json: str, input_text: str, *, context: NativeContext |
     pointer = lib.parsanol_parg_parse(grammar_json.encode("utf-8"), input_text.encode("utf-8"))
     if not pointer:
         return None
-    return json.loads(_take_owned(pointer, context=context))
+    return loads(_take_owned(pointer, context=context))
 
 
 def parse_with_compatibility(envelope_json: str, entry: str, input_text: str,
@@ -394,7 +405,7 @@ def parse_with_compatibility(envelope_json: str, entry: str, input_text: str,
     parse.restype = ctypes.c_void_p
     pointer = parse(envelope_json.encode("utf-8"), entry.encode("utf-8"),
                     input_text.encode("utf-8"), int(compatibility == "parslet"))
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
         raise ParsanolError("invalid native compatibility result envelope")
     return result
@@ -409,7 +420,7 @@ def failure_wire(grammar_json: str, input_text: str, *, context: NativeContext |
     pointer = lib.parsanol_parg_error(grammar_json.encode("utf-8"), input_text.encode("utf-8"))
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "failure wire unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -421,7 +432,7 @@ def parse_shaped_prepared(handle: int, input_text: str, *, context: NativeContex
     pointer = lib.parsanol_parg_parse_prepared(ctypes.c_void_p(handle), input_text.encode("utf-8"))
     if not pointer:
         return None
-    return json.loads(_take_owned(pointer, context=context))
+    return loads(_take_owned(pointer, context=context))
 
 
 def failure_wire_prepared(handle: int, input_text: str, *, context: NativeContext | None = None) -> dict:
@@ -431,7 +442,7 @@ def failure_wire_prepared(handle: int, input_text: str, *, context: NativeContex
     pointer = lib.parsanol_parg_error_prepared(ctypes.c_void_p(handle), input_text.encode("utf-8"))
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "failure wire unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -456,7 +467,7 @@ def parse_and_bind(envelope_json: str, entry: str | None, input_text: str, *,
     )
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "parse and bind unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -487,7 +498,7 @@ def artifact_parse_and_bind(artifact_handle: int, entry: str | None, input_text:
     )
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "parse and bind unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -513,7 +524,7 @@ def artifact_parse_with_compatibility(artifact_handle: int, entry: str | None,
     )
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "compatibility parse unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -537,7 +548,7 @@ def artifact_parse_recovering(artifact_handle: int, entry: str | None, input_tex
     )
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "recovery envelope unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -650,7 +661,7 @@ def parse_recovering(
     )
     if not pointer:
         raise ParsanolError(_last_error(context=context) or "recovery envelope unavailable")
-    result = json.loads(_take_owned(pointer, context=context))
+    result = loads(_take_owned(pointer, context=context))
     return result if isinstance(result, dict) else {}
 
 
@@ -758,7 +769,7 @@ def mask_open(artifact_json: str, entry: str | None = None,
             if token_id in seen:
                 raise ValueError(f"duplicate token id {token_id} in vocab")
             seen.add(token_id)
-        vocab_wire = json.dumps(
+        vocab_wire = dumps(
             [{"id": token_id, "text": text} for token_id, text in vocab],
             ensure_ascii=False,
         ).encode("utf-8")

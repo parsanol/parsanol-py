@@ -10,7 +10,7 @@ order -- and spells floats the ECMAScript way (`-0.0` canonicalizes to `0`).
 
 from __future__ import annotations
 
-import json
+from ._json_lite import dumps
 
 from . import _ffi
 
@@ -25,10 +25,10 @@ def canonical_json(value) -> str:
     -- refuses rather than serializing into something no other runtime
     reproduces.
     """
-    return _ffi.canonical_json(json.dumps(value, ensure_ascii=False))
+    return _ffi.canonical_json(dumps(value, ensure_ascii=False))
 
 
 def canonical_sha256(value) -> str:
     """The lowercase hex sha256 of `canonical_json(value)`: the canonical
     gate a runtime checks its own value map against."""
-    return _ffi.canonical_sha256(json.dumps(value, ensure_ascii=False))
+    return _ffi.canonical_sha256(dumps(value, ensure_ascii=False))

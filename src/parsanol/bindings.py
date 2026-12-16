@@ -7,13 +7,14 @@ Pipeline: capture collection (BFS over the shaped tree, identical order)
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from .canonical import ruby_json_float
 
+# Annotations are strings under the future import: the type-only import
+# never runs (`typing` costs ~1.2 ms of a cold load leg on CPython 3.10).
+# A plain flag keeps the block visible to type checkers.
+TYPE_CHECKING = False
 if TYPE_CHECKING:
-    # Annotations only (strings under `from __future__ import
-    # annotations`): importing `typing` at runtime costs RSS on the
+    # Annotations only: importing `typing` at runtime costs RSS on the
     # load leg for nothing.
     from typing import Any
 
