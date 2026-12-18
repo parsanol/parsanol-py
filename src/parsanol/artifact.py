@@ -136,6 +136,7 @@ class PargArtifact:
         self._packed_entries: dict[str, int] = {}
         self._packed_source: bytes | None = None
         self._bind_handle: int | None = None
+        self._bind_entries: dict[str, int] = {}
         self._bind_handle_unavailable: bool = False
 
     def _require_open(self) -> None:
@@ -277,6 +278,9 @@ class PargArtifact:
                 native.packed_entry_free(prepared)
             native.packed_artifact_free(handle)
         if bind_handle is not None:
+            bind_entries, self._bind_entries = self._bind_entries, {}
+            for prepared in bind_entries.values():
+                native.packed_entry_free(prepared)
             native.packed_artifact_free(bind_handle)
 
     def __del__(self):
@@ -409,6 +413,9 @@ class PargArtifact:
         """The failure wire for a rejected input (no exception)."""
         if self.is_packed:
             return self._native.failure_wire_prepared(self._prepared_entry(entry), input_text)
+        prepared = self._bind_prepared_entry(entry)
+        if prepared is not None:
+            return self._native.failure_wire_prepared(prepared, input_text)
         return self._native.failure_wire(self._grammar_json(entry), input_text)
 
     def recovery_supported(self) -> bool:
@@ -484,6 +491,19 @@ class PargArtifact:
             self._bind_handle_unavailable = True
             return None
         return self._bind_handle
+
+    def _bind_prepared_entry(self, entry: str | None) -> int | None:
+        """A prepared-grammar handle from the artifact handle (rs#1010): the
+        artifact knows its source, so its failure wire carries rule_path."""""
+        handle = self._artifact_bind_handle()
+        if handle is None:
+            return None
+        name, _ = self._entry(entry)
+        prepared = self._bind_entries.get(name)
+        if prepared is None:
+            prepared = self._native.packed_entry_handle(handle, name)
+            self._bind_entries[name] = prepared
+        return prepared
 
     def parse_and_bind(self, input_text: str, entry: str | None = None) -> dict:
         """Parse + apply the entry's bindings in ONE engine call — the
