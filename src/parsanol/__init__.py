@@ -4,7 +4,7 @@ Loads checksummed parsanol-tree/v2 artifacts and parses through the parsanol
 C ABI (the same engine the Ruby, Rust, wasm, and TypeScript runtimes use).
 """
 
-from .artifact import ParseFailed, PargArtifact, apply_bindings
+from .artifact import ParseFailed, PargArtifact, SchemaVersionError, apply_bindings
 from .bindings import Bindings, BindingsError, canonical as canonical_value, collect_captures
 from .canonical import canonical_json, checksum_hex, ruby_json_float, verify_checksum
 from ._ffi import (
@@ -79,6 +79,7 @@ __all__ = [
     "BindingsError",
     "PargArtifact",
     "ParseFailed",
+    "SchemaVersionError",
     "ParsanolError", "NativeResourceError",
     "NativeContext",
     "TestRun",

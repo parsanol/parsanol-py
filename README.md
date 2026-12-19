@@ -153,11 +153,13 @@ incomplete.
 | Artifact load + sha256 verification | **works** — the canonical-form port is byte-exact against the reference compiler (all 39 corpus checksums verify) |
 | Native parse (shaped tree, slice wire) | **works** |
 | Packed artifacts (format v2): `pack`, `from_bytes`, `from_path` on either format | **works** (engine >= 1.7.0) |
-| Failure wire | **works** |
+| Failure wire | **works** — carries the structured diagnostic (code, offset, line, column, expected, rule_path, message, severity; rs#1010) |
 | Embedded tests: accept / reject / capture | **works** — all 155 corpus cases replay with zero failures |
 | Embedded tests: example / shape | **works** — the bindings/flattening port landed ([ticket 0003](docs/tickets/0003-bindings-and-flattening.md)) |
-| `parse_recovering` | not yet — needs a C-ABI export ([ticket 0002](docs/tickets/0002-recovery-export.md)) |
-| Dynamic / runtime-state artifacts | rejected upstream by contract (Ruby-tier) |
+| `parse_recovering` | **works** — the recovery envelope through the C ABI (engine >= 0.18.19) |
+| `schema_version` validation | **works** — absent/null legacy accepted; present must be MAJOR.MINOR.PATCH with major 1 (rs#1007), else `SchemaVersionError` |
+| State atoms / Unicode boundaries | **works** — the engine's portable state atoms and Unicode classes/word boundaries/lookbehind |
+| Incremental sessions | not exposed — the engine's `IncrementalParser` is Rust-only (no C ABI export) |
 | Wheels on PyPI | **published** — platform wheels with the vendored cdylib; a post-publish audit replays the corpus through the wheel installed from PyPI ([ticket 0001](docs/tickets/0001-packaging.md)) |
 
 ## Development
