@@ -3,11 +3,47 @@
 from __future__ import annotations
 
 import os
+import re
 
 from . import _ffi
 from .bindings import Bindings, canonical
 from .canonical import normalize_edition, verify_checksum
 from ._json_lite import dumps, loads
+
+# The explicit envelope schema version (rs#1007 / ruby#650): absent or
+# null is a legacy artifact (accepted); present must be a
+# major.minor.patch string whose major this runtime loads.
+SUPPORTED_SCHEMA_MAJOR = 1
+_SCHEMA_VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)\Z")
+
+
+class SchemaVersionError(ValueError):
+    """The artifact declares a schema_version this runtime cannot load."""
+
+
+def validate_schema_version(schema_version) -> None:
+    """Reject an artifact schema_version this runtime does not load.
+
+    Mirrors the engine's check (rs#1007) and the Ruby loader: absent or
+    null is a legacy artifact, a string must be MAJOR.MINOR.PATCH, and
+    the major must match what this runtime implements.
+    """
+    if schema_version is None:
+        return
+    match = (isinstance(schema_version, str)
+             and _SCHEMA_VERSION_PATTERN.match(schema_version))
+    if not match:
+        raise SchemaVersionError(
+            f"artifact schema_version {schema_version!r} is malformed "
+            f"(want MAJOR.MINOR.PATCH; this runtime supports "
+            f"{SUPPORTED_SCHEMA_MAJOR}.x.y)"
+        )
+    if int(match.group(1)) != SUPPORTED_SCHEMA_MAJOR:
+        raise SchemaVersionError(
+            f"artifact schema_version {schema_version!r} is not supported "
+            f"by this runtime (supports {SUPPORTED_SCHEMA_MAJOR}.x.y) — "
+            "upgrade parsanol or recompile the grammar"
+        )
 
 
 def __getattr__(name: str):
@@ -106,6 +142,7 @@ class PargArtifact:
                 _ffi.NativeContext(library_path) if library_path is not None else _ffi)
 
     def _adopt(self, envelope: dict, context, *, packed_handle: int | None = None) -> None:
+        validate_schema_version(envelope.get("schema_version"))
         level = normalize_edition(envelope.get("edition"))
         if level is None:
             raise ValueError(
