@@ -140,9 +140,9 @@ The format, the C ABI and the measurement:
 ## Releases
 
 parsanol is one product on **four runtimes**: **rs** (crates.io +
-`@parsanol/wasm` + release binaries), **ruby** (rubygems), **python**
+release binaries), **ruby** (rubygems), **python**
 (PyPI, this package), and **typescript** (npm, `parsanol` — the
-wasm-backed runtime). **Every engine update releases all four
+wasm-backed runtime, the wasm build included in `parsanol/browser`). **Every engine update releases all four
 together**; a release that ships some runtimes and not the rest is
 incomplete.
 
