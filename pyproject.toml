@@ -20,7 +20,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://www.parsanol.org"
-Repository = "https://github.com/parsanol/parsanol-python"
+Repository = "https://github.com/parsanol/parsanol-py"
 
 [tool.setuptools.packages.find]
 where = ["src"]

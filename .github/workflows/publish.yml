@@ -2,7 +2,7 @@ name: Publish to PyPI
 
 # Trusted publishing (OIDC): requires the owner-side pending-publisher
 # registration on pypi.org — project name `parsanol`, owner `parsanol`,
-# repository `parsanol-python`, workflow `publish.yml`. No API token.
+# repository `parsanol-py`, workflow `publish.yml`. No API token.
 #
 # Wheels only: the sdist would carry no engine (the Rust sources are a
 # submodule of this repo, not of the archive), so a source install could
