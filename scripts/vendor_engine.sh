@@ -87,8 +87,21 @@ case "$os" in
     else
     case "$(uname -m)" in
       x86_64 | aarch64)
-        # the emulated container is the target: a plain host build
-        build
+        # the container is the target: a plain host build. rustup's
+        # x86_64/aarch64 musl host targets default to a static CRT,
+        # which refuses cdylib; in the musllinux containers disable
+        # crt-static so the engine links dynamically against musl's
+        # libc (maturin's musl dylib rule).
+        host="$(rustc -vV | sed -n 's/^host: //p')"
+        case "$host" in
+          *musl*)
+            (cd tmp/engine && RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=-crt-static" \
+              cargo build -p parsanol-ffi --release)
+            ;;
+          *)
+            build
+            ;;
+        esac
         ;;
       i686)
         if [ "${PARSANOL_MUSL:-}" = "1" ]; then

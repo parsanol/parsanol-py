@@ -77,7 +77,7 @@ jobs:
           - { os: ubuntu-24.04-arm, dist: manylinux-aarch64, image: 'quay.io/pypa/manylinux2014_aarch64:2026.12.19-1', docker_platform: linux/arm64, python: cp312-cp312, platform_tag: 'manylinux2014_aarch64.manylinux_2_17_aarch64' }
           - { os: ubuntu-latest, dist: manylinux-ppc64le, image: 'ghcr.io/rust-cross/manylinux2014-cross:ppc64le', docker_platform: linux/amd64, cross_target: powerpc64le-unknown-linux-gnu, smoke_image: 'quay.io/pypa/manylinux2014_ppc64le:2026.12.19-1', smoke_platform: linux/ppc64le, python: cp312-cp312, platform_tag: 'manylinux2014_ppc64le.manylinux_2_17_ppc64le', qemu: true }
           - { os: ubuntu-latest, dist: manylinux-s390x, image: 'ghcr.io/rust-cross/manylinux2014-cross:s390x', docker_platform: linux/amd64, cross_target: s390x-unknown-linux-gnu, smoke_image: 'quay.io/pypa/manylinux2014_s390x:2026.12.19-1', smoke_platform: linux/s390x, python: cp312-cp312, platform_tag: 'manylinux2014_s390x.manylinux_2_17_s390x', qemu: true }
-          - { os: ubuntu-latest, dist: manylinux-armv7l, image: 'ghcr.io/rust-cross/manylinux2014-cross:armv7', docker_platform: linux/amd64, cross_target: armv7-unknown-linux-gnueabihf, smoke_image: 'quay.io/pypa/manylinux_2_31_armv7l:2026.12.19-1', smoke_platform: linux/arm/v7, python: cp312-cp312, smoke_python: cp39-cp39, platform_tag: 'manylinux2014_armv7l.manylinux_2_17_armv7l', qemu: true, abi_proof: true }
+          - { os: ubuntu-latest, dist: manylinux-armv7l, image: 'ghcr.io/rust-cross/manylinux2014-cross:armv7', docker_platform: linux/amd64, cross_target: armv7-unknown-linux-gnueabihf, smoke_image: 'quay.io/pypa/manylinux_2_31_armv7l:2026.12.19-1', smoke_platform: linux/arm/v7, python: cp312-cp312, platform_tag: 'manylinux2014_armv7l.manylinux_2_17_armv7l', qemu: true, abi_proof: true }
           # musllinux_1_2
           - { os: ubuntu-22.04, dist: musllinux-x86_64, image: 'quay.io/pypa/musllinux_1_2_x86_64:2026.12.19-1', docker_platform: linux/amd64, python: cp312-cp312, platform_tag: musllinux_1_2_x86_64, musl: true }
           - { os: ubuntu-24.04-arm, dist: musllinux-aarch64, image: 'quay.io/pypa/musllinux_1_2_aarch64:2026.12.19-1', docker_platform: linux/arm64, python: cp312-cp312, platform_tag: musllinux_1_2_aarch64, musl: true }
@@ -102,7 +102,16 @@ jobs:
             "${{ matrix.image }}" \
             bash -c '
               set -euo pipefail
-              export PATH=/opt/python/${{ matrix.python }}/bin:$PATH
+              if [ -n "${{ matrix.cross_target }}" ]; then
+                # rust-cross images: /opt/python is the TARGET-arch
+                # interpreter (unrunnable on the x86_64 host). The wheel
+                # is pure Python apart from the vendored cdylib, so the
+                # host python (venv for pip) builds it.
+                python3 -m venv /tmp/wheelbuild
+                export PATH=/tmp/wheelbuild/bin:$PATH
+              else
+                export PATH=/opt/python/${{ matrix.python }}/bin:$PATH
+              fi
               bash scripts/vendor_engine.sh
               if [ "${{ matrix.musl }}" != "true" ]; then
                 bash scripts/assert_glibc_2_17.sh src/parsanol/lib/libparsanol.so

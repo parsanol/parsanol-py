@@ -44,33 +44,47 @@ case "$MODE" in
 
     cat > "$STAGE/abi_smoke.c" <<'EOF'
 /* Minimal C ABI smoke: the wheel's libparsanol.so must load and parse
-   on glibc 2.17 (the manylinux_2_17 promise). */
+   on glibc 2.17 (the manylinux_2_17 promise). The cdylib carries no
+   SONAME, so it is dlopen'd by path from the staged sysroot's lib dir
+   rather than linked (which would bake an absolute build-host path into
+   DT_NEEDED). */
+#include <dlfcn.h>
 #include <stdio.h>
 
-extern const char *parsanol_version(void);
-extern const char *parsanol_parg_parse(const char *grammar, const char *input);
-extern void parsanol_parg_free(void *pointer);
-
 int main(void) {
-    const char *tree = parsanol_parg_parse(
+    void *lib = dlopen("./libparsanol.so", RTLD_NOW);
+    if (lib == 0) {
+        fprintf(stderr, "FAIL: dlopen: %s\n", dlerror());
+        return 1;
+    }
+    const char *(*parsanol_version)(void) =
+        (const char *(*)(void))dlsym(lib, "parsanol_version");
+    const char *(*parse)(const char *, const char *) =
+        (const char *(*)(const char *, const char *))dlsym(lib, "parsanol_parg_parse");
+    void (*free_owned)(void *) = (void (*)(void *))dlsym(lib, "parsanol_parg_free");
+    if (parsanol_version == 0 || parse == 0 || free_owned == 0) {
+        fprintf(stderr, "FAIL: missing C ABI export: %s\n", dlerror());
+        return 1;
+    }
+    const char *tree = parse(
         "{\"root\": 0, \"atoms\": [{\"Str\": {\"pattern\": \"ab\"}}]}", "ab");
     if (tree == 0) {
         fprintf(stderr, "FAIL: parsanol_parg_parse returned NULL\n");
         return 1;
     }
     printf("parsanol %s parsed on glibc 2.17: %s\n", parsanol_version(), tree);
-    parsanol_parg_free((void *)tree);
+    free_owned((void *)tree);
     return 0;
 }
 EOF
-    "$TRIPLE-gcc" "$STAGE/abi_smoke.c" "$SO" -o "$STAGE/abi_smoke"
+    "$TRIPLE-gcc" "$STAGE/abi_smoke.c" -ldl -o "$STAGE/abi_smoke"
     readelf_bin="$(command -v "${TRIPLE}-readelf" || command -v readelf)"
     PARSANOL_READELF="$readelf_bin" bash "$ROOT/scripts/assert_glibc_2_17.sh" "$SO"
     echo "staged glibc 2.17 ABI proof in $STAGE"
     ;;
 
   run)
-    qemu-arm-static -L "$STAGE/sysroot" "$STAGE/abi_smoke"
+    (cd "$STAGE/sysroot/lib" && qemu-arm-static -L "$STAGE/sysroot" "$STAGE/abi_smoke")
     ;;
 
   *)

@@ -10,10 +10,15 @@
 set -euo pipefail
 
 so="${1:-src/parsanol/lib/libparsanol.so}"
-readelf_bin="${PARSANOL_READELF:-readelf}"
-# a cross toolchain's readelf is preferred when named via env; fall back
-# to the host binutils one (it reads any ELF)
-command -v "$readelf_bin" >/dev/null 2>&1 || readelf_bin="readelf"
+# The rust-cross cross images alias the bare `readelf` to the TARGET
+# architecture's binutils (qemu would have to run it), so prefer the
+# prefixed tool they name in TARGET_READELF; the native manylinux
+# containers have no TARGET_READELF and a host `readelf`.
+readelf_bin="${PARSANOL_READELF:-${TARGET_READELF:-readelf}}"
+command -v "$readelf_bin" >/dev/null 2>&1 || {
+  echo "assert_glibc_2_17: readelf not found: $readelf_bin" >&2
+  exit 1
+}
 info="$(mktemp)"
 trap 'rm -f "$info"' EXIT
 
