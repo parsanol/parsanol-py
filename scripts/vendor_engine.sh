@@ -2,12 +2,14 @@
 # Vendor the engine into the wheel build (the cibuildwheel BEFORE_ALL).
 #
 # Runs INSIDE each wheel build environment — native runners, and the
-# QEMU-emulated manylinux/musllinux containers for the cross-arch
-# legs, where the emulated host is the target: rustup installs the
-# emulated toolchain and cargo builds natively for it (the
-# leptris/leptris-py#346 pattern). macOS builds both slices and lipos
-# a universal2 engine; Windows legs pass PARSANOL_RUST_TARGET for the
-# cross arches (the runner stays x64).
+# pinned manylinux/musllinux containers for the Linux legs. In a
+# container the emulated/container userland IS the target: rustup (or,
+# where rustup has no host triple, Alpine's packaged rust) installs in
+# place and cargo builds natively for it. Cross builds pass
+# PARSANOL_RUST_TARGET for the rust-cross containers (the image's env
+# carries the target linker and glibc 2.17 sysroot). macOS builds both
+# slices and lipos a universal2 engine; Windows legs pass
+# PARSANOL_RUST_TARGET for the cross arches (the runner stays x64).
 #
 # The ENGINE SOURCE comes from the pinned release tree
 # (parsanol-rs-version.txt carries the release COMMIT; the engine
@@ -31,6 +33,20 @@ if ! command -v cargo >/dev/null 2>&1; then
         --repository http://dl-cdn.alpinelinux.org/alpine/edge/main \
         --allow-untrusted
       ;;
+    i686)
+      # rustup ships no i686-unknown-linux-musl host at all (the
+      # rustup-init download 404s), so the musl 32-bit containers take
+      # Alpine's packaged rustc (host triple i586-alpine-linux-musl,
+      # dynamic_linking=true) exactly like armv7. The glibc 32-bit
+      # manylinux2014 container keeps the rustup host below.
+      if [ "${PARSANOL_MUSL:-}" = "1" ]; then
+        apk add -q rust cargo \
+          --repository http://dl-cdn.alpinelinux.org/alpine/edge/main \
+          --allow-untrusted
+      else
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+      fi
+      ;;
     *)
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
       ;;
@@ -50,13 +66,13 @@ build() {
   (cd tmp/engine && cargo build -p parsanol-ffi --release $extra)
 }
 
-# The runner-side cross link (the Windows-leg pattern, on Linux too):
-# cargo-zigbuild supplies the foreign-musl C toolchain via zig cc; the
-# emulated container never runs a toolchain installer, it only smokes
-# the finished wheel.
+# The cross link: the container supplies the foreign C toolchain and
+# sysroot (the rust-cross manylinux2014-cross images set the target
+# linker env), so a plain `cargo build --target` is the cross build.
 build_cross() {
   target="${1:?cross mode needs PARSANOL_RUST_TARGET}"
-  (cd tmp/engine && cargo zigbuild -p parsanol-ffi --release --target "$target")
+  (cd tmp/engine && env -u CARGO_BUILD_TARGET \
+    cargo build -p parsanol-ffi --release --target "$target")
 }
 
 os="$(uname -s)"
@@ -71,13 +87,32 @@ case "$os" in
     else
     case "$(uname -m)" in
       x86_64 | aarch64)
-        # the emulated container is the target: a plain host build
-        build
+        # the container is the target: a plain host build. rustup's
+        # x86_64/aarch64 musl host targets default to a static CRT,
+        # which refuses cdylib; in the musllinux containers disable
+        # crt-static so the engine links dynamically against musl's
+        # libc (maturin's musl dylib rule).
+        host="$(rustc -vV | sed -n 's/^host: //p')"
+        case "$host" in
+          *musl*)
+            (cd tmp/engine && RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=-crt-static" \
+              cargo build -p parsanol-ffi --release)
+            ;;
+          *)
+            build
+            ;;
+        esac
         ;;
       i686)
-        rustup target add i686-unknown-linux-gnu
-        build "--target i686-unknown-linux-gnu"
-        out="tmp/engine/target/i686-unknown-linux-gnu/release/libparsanol.so"
+        if [ "${PARSANOL_MUSL:-}" = "1" ]; then
+          # Alpine's packaged rustc: a plain host build links the
+          # container's musl gcc (dynamic_linking=true)
+          build
+        else
+          rustup target add i686-unknown-linux-gnu
+          build "--target i686-unknown-linux-gnu"
+          out="tmp/engine/target/i686-unknown-linux-gnu/release/libparsanol.so"
+        fi
         ;;
       armv7l | armv8l)
         # Alpine's packaged rustc uses host triple armv7-alpine-linux-musleabihf

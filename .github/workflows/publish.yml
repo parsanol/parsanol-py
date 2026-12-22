@@ -27,11 +27,10 @@ jobs:
 
   publish:
     needs: wheels
-    # The emulated green-watch legs (armv7-musl: allow_fail) mark the
-    # wheels call failed at the workflow_call boundary even though the
-    # job itself is continue-on-error; the upload proceeds with the
-    # wheels that built and the audit stays the honesty leg.
-    if: ${{ !cancelled() && needs.wheels.result != 'skipped' }}
+    # Every wheels leg is a hard gate now (no allow-fail legs): a failed
+    # leg means an incomplete matrix, and the same version must never be
+    # published half-built — the run stays red and nothing uploads.
+    if: ${{ needs.wheels.result == 'success' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
