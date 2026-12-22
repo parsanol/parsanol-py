@@ -1,4 +1,4 @@
-"""Runtime parity fixtures (parsanol-python#140).
+"""Runtime parity fixtures (parsanol-py#140).
 
 Shared conformance cases for features the engine carries: state atoms,
 Unicode boundaries/lookbehind/classes, and large-input stack safety.

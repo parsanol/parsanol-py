@@ -9,7 +9,7 @@ and supported floors are never agent calls):
    release makes the vendored cdylib stale, exactly like the Ruby ext lock).
 
 **Owner decisions taken:** the name `parsanol` and trusted publishing
-(project `parsanol`, owner `parsanol`, repo `parsanol-python`, workflow
+(project `parsanol`, owner `parsanol`, repo `parsanol-py`, workflow
 `publish.yml`) are registered on PyPI. 0.1.0 was published first.
 
 ## Work

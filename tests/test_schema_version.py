@@ -1,4 +1,4 @@
-"""Schema-version validation at load (rs#1007; parsanol-python#140).
+"""Schema-version validation at load (rs#1007; parsanol-py#140).
 
 Absent or null is a legacy artifact (accepted); a present field must be
 MAJOR.MINOR.PATCH and its major must match what this runtime loads.

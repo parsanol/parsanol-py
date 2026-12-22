@@ -1,4 +1,4 @@
-"""Structured parse diagnostics parity (parsanol-python#140 / rs#1010).
+"""Structured parse diagnostics parity (parsanol-py#140 / rs#1010).
 
 The shared fixture `tests/fixtures/parg_diagnostics_parity.json` is
 mirrored in parsanol-rs and parsanol-ruby; the artifact beside it was
