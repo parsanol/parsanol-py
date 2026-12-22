@@ -77,9 +77,11 @@ jobs:
           - { os: ubuntu-24.04-arm, dist: manylinux-aarch64, image: 'quay.io/pypa/manylinux2014_aarch64:2026.12.19-1', docker_platform: linux/arm64, python: cp312-cp312, platform_tag: 'manylinux2014_aarch64.manylinux_2_17_aarch64' }
           - { os: ubuntu-latest, dist: manylinux-ppc64le, image: 'ghcr.io/rust-cross/manylinux2014-cross:ppc64le', docker_platform: linux/amd64, cross_target: powerpc64le-unknown-linux-gnu, smoke_image: 'quay.io/pypa/manylinux2014_ppc64le:2026.12.19-1', smoke_platform: linux/ppc64le, python: cp312-cp312, platform_tag: 'manylinux2014_ppc64le.manylinux_2_17_ppc64le', qemu: true }
           - { os: ubuntu-latest, dist: manylinux-s390x, image: 'ghcr.io/rust-cross/manylinux2014-cross:s390x', docker_platform: linux/amd64, cross_target: s390x-unknown-linux-gnu, smoke_image: 'quay.io/pypa/manylinux2014_s390x:2026.12.19-1', smoke_platform: linux/s390x, python: cp312-cp312, platform_tag: 'manylinux2014_s390x.manylinux_2_17_s390x', qemu: true }
-          # armv7l: the glibc 2.17 ABI proof needs apt's qemu-user-static,
-          # which ubuntu-latest (26.04) no longer carries — stay on 22.04
-          - { os: ubuntu-22.04, dist: manylinux-armv7l, image: 'ghcr.io/rust-cross/manylinux2014-cross:armv7', docker_platform: linux/amd64, cross_target: armv7-unknown-linux-gnueabihf, smoke_image: 'quay.io/pypa/manylinux_2_31_armv7l:2026.12.19-1', smoke_platform: linux/arm/v7, python: cp312-cp312, platform_tag: 'manylinux2014_armv7l.manylinux_2_17_armv7l', qemu: true, abi_proof: true }
+          # armv7l: the glibc 2.17 ABI proof needs apt's qemu-user-static
+          # (ubuntu-latest is 26.04 now, which dropped the package);
+          # pin 24.04 — its qemu 8.2 also runs the glibc 2.17 loader
+          # (22.04's qemu 6.2 segfaults it)
+          - { os: ubuntu-24.04, dist: manylinux-armv7l, image: 'ghcr.io/rust-cross/manylinux2014-cross:armv7', docker_platform: linux/amd64, cross_target: armv7-unknown-linux-gnueabihf, smoke_image: 'quay.io/pypa/manylinux_2_31_armv7l:2026.12.19-1', smoke_platform: linux/arm/v7, python: cp312-cp312, platform_tag: 'manylinux2014_armv7l.manylinux_2_17_armv7l', qemu: true, abi_proof: true }
           # musllinux_1_2
           - { os: ubuntu-22.04, dist: musllinux-x86_64, image: 'quay.io/pypa/musllinux_1_2_x86_64:2026.12.19-1', docker_platform: linux/amd64, python: cp312-cp312, platform_tag: musllinux_1_2_x86_64, musl: true }
           - { os: ubuntu-24.04-arm, dist: musllinux-aarch64, image: 'quay.io/pypa/musllinux_1_2_aarch64:2026.12.19-1', docker_platform: linux/arm64, python: cp312-cp312, platform_tag: musllinux_1_2_aarch64, musl: true }
