@@ -13,24 +13,27 @@ pip install parsanol
 ```
 
 Each platform wheel **vendors** the cdylib, and the full conformance
-suite runs on every wheel platform at build time (the emulated legs
-included):
+suite runs on every wheel platform at build time (the matrix matches
+semalume's, 14 wheels):
 
 | platform | tag | proof |
 |---|---|---|
-| Linux x86_64 (glibc) | manylinux_2_35 | full suite, native runner |
-| Linux aarch64 (glibc) | manylinux_2_35 | full suite, native arm runner |
-| Linux aarch64 (musl) | musllinux_1_2 | full suite, native arm runner |
-| Linux armv7l (musl) | musllinux_1_2 | full suite under qemu |
-| Linux ppc64le (glibc) | manylinux_2_28 | full suite under qemu |
-| Linux s390x (glibc) | manylinux_2_28 | big-endian; full suite under qemu |
-| Linux riscv64 (musl) | musllinux_1_2 | full suite under qemu |
+| Linux x86_64 (glibc) | manylinux2014 + manylinux_2_17 | full suite inside the glibc 2.17 container |
+| Linux i686 (glibc) | manylinux2014 + manylinux_2_17 | full suite inside the glibc 2.17 32-bit container |
+| Linux aarch64 (glibc) | manylinux2014 + manylinux_2_17 | full suite inside the glibc 2.17 container on a native arm runner |
+| Linux armv7l (glibc) | manylinux2014 + manylinux_2_17 | cross-built against the glibc 2.17 sysroot; C ABI harness under qemu on that sysroot's loader, plus the full suite on armv7 glibc under qemu |
+| Linux ppc64le (glibc) | manylinux2014 + manylinux_2_17 | cross-built against the glibc 2.17 sysroot; full suite inside the glibc 2.17 container under qemu |
+| Linux s390x (glibc) | manylinux2014 + manylinux_2_17 | big-endian; same proof as ppc64le |
+| Linux x86_64 (musl) | musllinux_1_2 | full suite inside the musl container |
+| Linux i686 (musl) | musllinux_1_2 | full suite inside the musl 32-bit container |
+| Linux aarch64 (musl) | musllinux_1_2 | full suite inside the musl container on a native arm runner |
+| Linux armv7l (musl) | musllinux_1_2 | full suite inside the musl container under qemu |
 | macOS x86_64 + arm64 | macosx_11_0_universal2 | lipo'd engine; native runners |
 | Windows x64 / ARM64 / x86 | win_amd64 / win_arm64 / win32 | full suite, native runner |
 
-There is no i686 (32-bit x86 Linux) wheel: the manylinux i686 images
-were discontinued upstream (the quay images 404). riscv64 ships
-musl-only for the same reason (the glibc riscv64 images left quay).
+riscv64 ships no wheel (not in the supported matrix; the engine has no
+glibc riscv64 tier upstream and the musl-only build was an emulated
+side lane).
 
 There is no sdist — the Rust sources are a submodule of the
 repository, not of the archive, so a source install could never load
