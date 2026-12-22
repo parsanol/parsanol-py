@@ -21,13 +21,16 @@ included):
 | Linux x86_64 (glibc) | manylinux_2_35 | full suite, native runner |
 | Linux aarch64 (glibc) | manylinux_2_35 | full suite, native arm runner |
 | Linux aarch64 (musl) | musllinux_1_2 | full suite, native arm runner |
-| Linux i686 (glibc) | manylinux_2_35 | full suite under qemu |
 | Linux armv7l (musl) | musllinux_1_2 | full suite under qemu |
-| Linux ppc64le | manylinux_2_35 | full suite under qemu |
-| Linux s390x | manylinux_2_35 | big-endian; full suite under qemu |
-| Linux riscv64 | manylinux_2_35 | full suite under qemu |
+| Linux ppc64le (glibc) | manylinux_2_28 | full suite under qemu |
+| Linux s390x (glibc) | manylinux_2_28 | big-endian; full suite under qemu |
+| Linux riscv64 (musl) | musllinux_1_2 | full suite under qemu |
 | macOS x86_64 + arm64 | macosx_11_0_universal2 | lipo'd engine; native runners |
 | Windows x64 / ARM64 / x86 | win_amd64 / win_arm64 / win32 | full suite, native runner |
+
+There is no i686 (32-bit x86 Linux) wheel: the manylinux i686 images
+were discontinued upstream (the quay images 404). riscv64 ships
+musl-only for the same reason (the glibc riscv64 images left quay).
 
 There is no sdist — the Rust sources are a submodule of the
 repository, not of the archive, so a source install could never load
