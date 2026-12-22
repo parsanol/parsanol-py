@@ -10,11 +10,14 @@
 #     - compiles a tiny C harness against the vendored libparsanol.so
 #       with the image's armv7 cross gcc and its glibc 2.17 sysroot
 #     - asserts the .so asks for no glibc symbol newer than 2.17
-#     - stages the sysroot, the .so, and the harness under tmp/
-#   run      (on the ubuntu runner, after installing qemu-user-static)
-#     - executes the harness with qemu-arm under that glibc 2.17
-#       sysroot, driving the wheel's own libparsanol.so through the C
-#       ABI (version, parse, free)
+#     - stages the harness, the .so, and libgcc_s.so.1 under tmp/
+#   run      (on the runner, under setup-qemu's binfmt qemu-arm)
+#     - executes the harness inside an armv7 CentOS 7 container — its
+#       libc IS glibc 2.17 — driving the wheel's own libparsanol.so
+#       through the C ABI (version, parse, free)
+#
+# (host-side qemu-user-static segfaulted the crosstool glibc 2.17
+# loader; the container binfmt path uses the real CentOS 7 runtime.)
 #
 # The full Python suite then replays on armv7 glibc in the
 # manylinux_2_31 container (see wheels.yml); this harness is the
@@ -31,22 +34,21 @@ case "$MODE" in
   prepare)
     sysroot="/usr/$TRIPLE/$TRIPLE/sysroot"
     [ -d "$sysroot" ] || { echo "missing cross sysroot: $sysroot" >&2; exit 1; }
-    mkdir -p "$STAGE/sysroot"
-    cp -a "$sysroot/." "$STAGE/sysroot/"
-    cp "$SO" "$STAGE/sysroot/lib/"
+    mkdir -p "$STAGE/extra"
+    cp "$SO" "$STAGE/libparsanol.so"
 
-    # libgcc_s.so.1 is a NEEDED of the cdylib; the crosstool sysroot
-    # does not always carry it, the cross gcc's own lib dir does.
-    if [ ! -e "$STAGE/sysroot/lib/libgcc_s.so.1" ]; then
+    # libgcc_s.so.1 is a NEEDED of the cdylib; the CentOS 7 container's
+    # glibc is the runtime, libgcc comes from the cross sysroot.
+    libgcc_so="$sysroot/lib/libgcc_s.so.1"
+    [ -e "$libgcc_so" ] || \
       libgcc_so="$(dirname "$("$TRIPLE-gcc" -print-libgcc-file-name)")/libgcc_s.so.1"
-      cp "$libgcc_so" "$STAGE/sysroot/lib/"
-    fi
+    cp "$libgcc_so" "$STAGE/extra/libgcc_s.so.1"
 
     cat > "$STAGE/abi_smoke.c" <<'EOF'
 /* Minimal C ABI smoke: the wheel's libparsanol.so must load and parse
    on glibc 2.17 (the manylinux_2_17 promise). The cdylib carries no
-   SONAME, so it is dlopen'd by path from the staged sysroot's lib dir
-   rather than linked (which would bake an absolute build-host path into
+   SONAME, so it is dlopen'd by relative path (cwd carries it) rather
+   than linked (which would bake an absolute build-host path into
    DT_NEEDED). */
 #include <dlfcn.h>
 #include <stdio.h>
@@ -84,7 +86,10 @@ EOF
     ;;
 
   run)
-    (cd "$STAGE/sysroot/lib" && qemu-arm-static -L "$STAGE/sysroot" "$STAGE/abi_smoke")
+    docker run --rm --platform linux/arm/v7 \
+      -v "$STAGE":/proof -w /proof -e LD_LIBRARY_PATH=/proof/extra \
+      arm32v7/centos:7 \
+      bash -c 'ldd --version | head -1; exec /proof/abi_smoke'
     ;;
 
   *)
