@@ -31,9 +31,8 @@ semalume's, 14 wheels):
 | macOS x86_64 + arm64 | macosx_11_0_universal2 | lipo'd engine; native runners |
 | Windows x64 / ARM64 / x86 | win_amd64 / win_arm64 / win32 | full suite, native runner |
 
-riscv64 ships no wheel (not in the supported matrix; the engine has no
-glibc riscv64 tier upstream and the musl-only build was an emulated
-side lane).
+riscv64 ships no wheel: it is not in the semalume-matched matrix (the
+previous musl-only qemu side lane was dropped).
 
 There is no sdist — the Rust sources are a submodule of the
 repository, not of the archive, so a source install could never load
