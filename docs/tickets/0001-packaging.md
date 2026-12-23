@@ -9,8 +9,19 @@ and supported floors are never agent calls):
    release makes the vendored cdylib stale, exactly like the Ruby ext lock).
 
 **Owner decisions taken:** the name `parsanol` and trusted publishing
-(project `parsanol`, owner `parsanol`, repo `parsanol-py`, workflow
-`publish.yml`) are registered on PyPI. 0.1.0 was published first.
+(project `parsanol`, owner `parsanol`) are registered on PyPI. 0.1.0 was
+published first. The publisher's repository/workflow follow the repo:
+`parsanol-py` / `release.yml` (see the rename note).
+
+**RENAME NOTE (2026-12-23):** the repository was renamed `parsanol-python`
+-> `parsanol-py` (#152) and the publishing workflow file is now
+`release.yml` (was `publish.yml`). PyPI's trusted publisher must name
+repository `parsanol-py`, workflow `release.yml`, environment `pypi` —
+trusted publishing binds to the repository and workflow file names (see
+#154).
+
+**Status:** DONE — the wheel matrix shipped (#149);
+the PyPI 1.8.20.0 publish is blocked on the trusted-publisher rename (#154).
 
 ## Work
 
@@ -24,7 +35,9 @@ and supported floors are never agent calls):
       (`manylinux_2_35_x86_64`, `macosx_11_0_arm64`, `win_amd64`) before it
       is smoke-tested or uploaded. Without the retag the three OS builds
       collide as identically named `py3-none-any` files.
-- [ ] `musllinux` + arm variants — same set as the Ruby gem platforms.
+- [x] `musllinux` + arm variants — the semalume-matching 14-wheel matrix
+      (manylinux2014 x6, musllinux_1_2 x4, macosx_11_0_universal2,
+      win32 / win_amd64 / win_arm64) (#149).
 - [x] Trusted publishing to PyPI (the npm model: OIDC, no long-lived
       token).
 - [x] Post-publish: a shipped-audit leg that `pip install`s the released
