@@ -13,10 +13,11 @@ and supported floors are never agent calls):
 `publish.yml`) were registered on PyPI. 0.1.0 was published first.
 
 **RENAME NOTE (2026-12-23):** the repository was renamed `parsanol-python`
--> `parsanol-py` (#152) without updating the PyPI trusted publisher, so
-publishing 1.8.20.0 fails `invalid-publisher` (see #154). The publisher on
-PyPI must name `parsanol-py` before the next publish — trusted publishing
-binds to the repository name.
+-> `parsanol-py` (#152) and the publishing workflow file is now
+`release.yml` (was `publish.yml`). PyPI's trusted publisher must name
+repository `parsanol-py`, workflow `release.yml`, environment `pypi` —
+trusted publishing binds to the repository and workflow file names (see
+#154).
 
 **Status:** DONE — the wheel matrix shipped (#149);
 the PyPI 1.8.20.0 publish is blocked on the trusted-publisher rename (#154).
