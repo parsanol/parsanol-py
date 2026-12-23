@@ -2,7 +2,7 @@ name: Wheels
 
 # Builds release wheels for the supported platforms and uploads them as
 # workflow artifacts. PUBLISHING to PyPI is a separate, owner-gated step
-# (publish.yml, trusted publishing).
+# (release.yml, trusted publishing).
 #
 # The package is pure Python with a VENDORED cdylib, so setuptools tags
 # the wheel `py3-none-any` — wrong per platform. Every wheel is retagged
