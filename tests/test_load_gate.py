@@ -83,6 +83,18 @@ def test_the_json_lite_reader_matches_stdlib_and_falls_back_on_malformed():
         _json_lite.loads('{"a": }')
 
 
+def test_the_json_scanner_context_satisfies_the_runtime():
+    # Python 3.15's json decoder added `array_hook`: `_json.make_scanner`
+    # reads it from the context at build time and passes it to parse_array
+    # (parsanol-py#158).
+    from parsanol import _json_lite
+
+    assert _json_lite._SCAN_ONCE is not None
+    assert hasattr(_json_lite._CONTEXT, 'array_hook')
+    assert _json_lite.loads('[[], [1, [2]]]') == [[], [1, [2]]]
+    assert _json_lite._parse_array(('[]', 1), None, tuple) == ((), 2)
+
+
 def test_the_artifact_load_leg_never_loads_openssl():
     # The mirror's digest is CPython's builtin sha256 (`_sha2`/`_sha256`),
     # the backend hashlib itself falls back to without OpenSSL: the load
