@@ -70,12 +70,12 @@ def _parse_object(s_and_end, strict, scan_once, object_hook, object_pairs_hook, 
         end = _skip_whitespace(text, end + 1)
 
 
-def _parse_array(s_and_end, scan_once):
+def _parse_array(s_and_end, scan_once, array_hook=None):
     text, end = s_and_end
     length = len(text)
     end = _skip_whitespace(text, end)
     if end < length and text[end] == "]":
-        return [], end + 1
+        return (array_hook([]) if array_hook is not None else []), end + 1
     result = []
     while True:
         try:
@@ -88,7 +88,7 @@ def _parse_array(s_and_end, scan_once):
             raise ValueError("Expecting ',' delimiter")
         ch = text[end]
         if ch == "]":
-            return result, end + 1
+            return (array_hook(result) if array_hook is not None else result), end + 1
         if ch != ",":
             raise ValueError("Expecting ',' delimiter")
         end = _skip_whitespace(text, end + 1)
@@ -108,6 +108,9 @@ _CONTEXT.parse_constant = _CONSTANTS.__getitem__
 _CONTEXT.strict = True
 _CONTEXT.object_hook = None
 _CONTEXT.object_pairs_hook = None
+# Python 3.15's json decoder gained `array_hook` (the scanner reads it
+# from the context and passes it to parse_array).
+_CONTEXT.array_hook = None
 _CONTEXT.memo = {}
 _SCAN_ONCE = _make_scanner(_CONTEXT) if _make_scanner is not None else None
 

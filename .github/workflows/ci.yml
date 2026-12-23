@@ -15,7 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, macos-15]
-        python: ['3.9', '3.12']
+        # 3.15 is the newest stable interpreter. Its json decoder added
+        # `array_hook` — read from the `_json_lite` scanner context at
+        # build time and absent from it until #158.
+        python: ['3.9', '3.12', '3.15']
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
