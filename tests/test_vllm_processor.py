@@ -9,6 +9,7 @@ grammar-valid output — the scorer is the artifact oracle itself.
 
 from __future__ import annotations
 
+import ctypes
 from pathlib import Path
 
 import pytest
@@ -249,3 +250,65 @@ def test_every_masked_survivor_is_grammar_safe() -> None:
         assert completed, "the masked walk must reach a full parse"
     finally:
         processor.close()
+
+
+def test_mask_step_accepts_utf8_bytes_prefix() -> None:
+    """`mask_step` takes the prefix as bytes already (no per-call
+    re-encode): the wire must be identical to the str call."""
+    require_mask()
+    processor = isbn_processor()
+    try:
+        ids = [10, 8, 4]  # "978-0"
+        text = processor.prefix_text(ids)
+        wire_str = mask_step(processor._handle, text, context=processor._context)
+        wire_bytes = mask_step(
+            processor._handle, text.encode("utf-8"), context=processor._context
+        )
+        assert wire_bytes == wire_str
+        # A multi-byte token: the byte length, not the char length, is the wire key.
+        processor._text_of[20] = "é"
+        text2 = processor.prefix_text(ids + [20])
+        assert mask_step(processor._handle, text2, context=processor._context) == \
+            mask_step(processor._handle, text2.encode("utf-8"),
+                      context=processor._context)
+    finally:
+        processor.close()
+
+
+def test_prefix_bytes_tracks_prefix_text_incrementally() -> None:
+    """`prefix_bytes` is `prefix_text(...).encode('utf-8')` at every step,
+    including when the ids extend, shrink or diverge."""
+    require_mask()
+    processor = isbn_processor()
+    try:
+        processor._text_of[20] = "é"  # multi-byte: bytes != chars
+        sequences = [
+            [10], [10, 8], [10, 8, 4], [10, 8, 4, 5],   # grows
+            [10, 8],                                     # rewinds
+            [10, 8, 20],                                 # diverges (multi-byte)
+            [10, 8, 20, 4],                              # grows again
+            [],                                          # empties
+            [10, 8, 4, 5, 3],                            # rebuilds from empty
+        ]
+        for ids in sequences:
+            assert processor.prefix_bytes(ids) == processor.prefix_text(ids).encode("utf-8")
+        # The cached path is exercised: two successive grow steps.
+        processor.prefix_bytes([10])
+        processor.prefix_bytes([10, 8])
+        assert processor.prefix_bytes([10, 8, 4]) == "978-0".encode("utf-8")
+        # mask_for uses the byte prefix: same mask as the str path.
+        wire_ids = processor.mask_for([10, 8])
+        wire_str = mask_step(processor._handle, "978-", context=processor._context)
+        assert wire_ids == wire_str
+    finally:
+        processor.close()
+
+
+def test_typed_fn_cache_and_absent_exports() -> None:
+    from parsanol import _ffi
+
+    lib = _ffi.load()
+    a = _ffi._typed_fn(lib, "parsanol_version", [], ctypes.c_char_p)
+    b = _ffi._typed_fn(lib, "parsanol_version", [], ctypes.c_char_p)
+    assert a is not None and a is b, "the typed function must be cached"
+    assert _ffi._typed_fn(lib, "parsanol_no_such_export", [], None) is None

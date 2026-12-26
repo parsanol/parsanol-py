@@ -117,10 +117,34 @@ class ParsanolLogitsProcessor(_ProcessorBase):
         return "".join(self._token_text(token_id)
                        for token_id in self._as_id_list(input_ids))
 
+    def prefix_bytes(self, input_ids) -> bytes:
+        """The consumed prefix as UTF-8 bytes, cached incrementally.
+
+        Generation appends one token per step, so the common case is
+        `input_ids` extending the cached list by a few ids: only those
+        tokens' texts are encoded and appended. Anything else (a rewind,
+        a replaced prefix) rebuilds from scratch. Compare with
+        `prefix_text`, which re-joins and the caller then re-encodes.
+        """
+        ids = self._as_id_list(input_ids)
+        cached = self.__dict__.get("_prefix_cache")
+        if cached is not None:
+            done_ids, buf = cached
+            n = len(done_ids)
+            if len(ids) >= n and ids[:n] == done_ids:
+                for token_id in ids[n:]:
+                    buf.extend(self._token_text(token_id).encode("utf-8"))
+                done_ids.extend(ids[n:])
+                return bytes(buf)
+        buf = bytearray("".join(self._token_text(token_id) for token_id in ids)
+                        .encode("utf-8"))
+        self._prefix_cache = (list(ids), buf)
+        return bytes(buf)
+
     def mask_for(self, input_ids) -> bytes:
         """The next-step bitmask at the consumed prefix (the llguidance
         wire: bit i of word i/32, little-endian)."""
-        return mask_step(self._handle, self.prefix_text(input_ids),
+        return mask_step(self._handle, self.prefix_bytes(input_ids),
                          context=self._context)
 
     def apply_mask(self, input_ids, scores):
