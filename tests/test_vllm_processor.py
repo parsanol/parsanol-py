@@ -312,3 +312,47 @@ def test_typed_fn_cache_and_absent_exports() -> None:
     b = _ffi._typed_fn(lib, "parsanol_version", [], ctypes.c_char_p)
     assert a is not None and a is b, "the typed function must be cached"
     assert _ffi._typed_fn(lib, "parsanol_no_such_export", [], None) is None
+
+
+def test_mask_step_uses_the_caller_buffer_entry_when_exported() -> None:
+    """parsanol >= 1.8.23 (rs#1079): `mask_step` takes
+    `parsanol_mask_step_into` — the same wire as the allocating entry, no
+    per-step allocation; a too-small cached buffer grows once and answers."""
+    require_mask()
+    from parsanol import _ffi
+
+    lib = _ffi.load()
+    if not hasattr(lib, "parsanol_mask_step_into"):
+        pytest.skip("the loaded libparsanol predates parsanol_mask_step_into (engine >= 1.8.23)")
+    step = _ffi._typed_fn(
+        lib, "parsanol_mask_step",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)],
+        ctypes.c_int,
+    )
+    free = _ffi._typed_fn(lib, "parsanol_parg_free", [ctypes.c_void_p], None)
+
+    def allocating_wire(handle: int, prefix: bytes) -> bytes:
+        out = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        rc = step(ctypes.c_void_p(handle), prefix, len(prefix),
+                  ctypes.byref(out), ctypes.byref(out_len))
+        assert rc == 0, _ffi._last_error()
+        wire = ctypes.string_at(out, out_len.value)
+        free(ctypes.c_void_p(out.value))
+        return wire
+
+    processor = json_processor()
+    try:
+        for ids in ([], [1], [1, 3], [1, 3, 4], [1, 3, 4, 5]):
+            assert processor.mask_for(ids) == allocating_wire(processor._handle, processor.prefix_bytes(ids))
+        # Force the growth path: a one-byte cached buffer is too small for
+        # the 4-byte wire, so the call must retry with the needed length.
+        key = (id(lib), processor._handle, _ffi._thread_id())
+        _ffi._MASK_BUFFERS[key] = ctypes.create_string_buffer(1)
+        expected = allocating_wire(processor._handle, processor.prefix_bytes([1, 3]))
+        assert processor.mask_for([1, 3]) == expected
+        assert len(_ffi._MASK_BUFFERS[key]) >= len(expected)
+    finally:
+        _ffi._MASK_BUFFERS.pop((id(lib), processor._handle, _ffi._thread_id()), None)
+        processor.close()
