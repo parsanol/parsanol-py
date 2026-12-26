@@ -26,6 +26,30 @@ except ImportError:  # pragma: no cover - non-CPython
 
     _new_lock = threading.Lock
 
+# Assigning argtypes/restype on a ctypes function costs ~1 us per call;
+# the typed functions are cached once per loaded library (id-keyed with
+# the library kept alive beside it, so a collected library never hands
+# its id to a fresh one).
+_TYPED_FNS: dict[int, tuple[ctypes.CDLL, dict]] = {}
+
+
+def _typed_fn(lib: ctypes.CDLL, name: str, argtypes, restype):
+    """The library's `name` function typed once; None when it is absent."""
+    entry = _TYPED_FNS.get(id(lib))
+    if entry is None or entry[0] is not lib:
+        entry = (lib, {})
+        _TYPED_FNS[id(lib)] = entry
+    fn = entry[1].get(name)
+    if fn is None:
+        try:
+            fn = getattr(lib, name)
+        except AttributeError:
+            return None
+        fn.argtypes = argtypes
+        fn.restype = restype
+        entry[1][name] = fn
+    return fn
+
 _LIB_NAMES = (
     "libparsanol.dylib",
     "libparsanol.so",
@@ -788,28 +812,26 @@ def mask_open(artifact_json: str, entry: str | None = None,
     return handle
 
 
-def mask_step(handle: int, prefix: str, *, context: NativeContext | None = None) -> bytes:
+def mask_step(handle: int, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
     """The next-step token bitmask at `prefix` (the consumed text so
     far), in the llguidance wire format: bit i of word i/32 (packed
     little-endian u32 words) = token i allowed. The bytes legitimately
     contain interior NULs — this returns the exact wire length, never
     stopping at a NUL. The buffer is freed engine-side before returning.
+    `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
     """
     lib = context.load() if context is not None else load()
-    if not hasattr(lib, "parsanol_mask_step"):
+    step = _typed_fn(
+        lib, "parsanol_mask_step",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)],
+        ctypes.c_int,
+    )
+    if step is None:
         raise ParsanolError(
             "the loaded libparsanol lacks parsanol_mask_step (rs#530 mask ABI)"
         )
-    step = lib.parsanol_mask_step
-    step.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    step.restype = ctypes.c_int
-    data = prefix.encode("utf-8")
+    data = prefix.encode("utf-8") if isinstance(prefix, str) else prefix
     out = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
     rc = step(ctypes.c_void_p(handle), data, len(data),
@@ -820,20 +842,21 @@ def mask_step(handle: int, prefix: str, *, context: NativeContext | None = None)
     try:
         return ctypes.string_at(out, out_len.value)
     finally:
-        lib.parsanol_parg_free(ctypes.c_void_p(out.value))
+        parsanol_parg_free = _typed_fn(lib, "parsanol_parg_free",
+                                       [ctypes.c_void_p], None)
+        if parsanol_parg_free is not None:
+            parsanol_parg_free(ctypes.c_void_p(out.value))
 
 
 def mask_free(handle: int, *, context: NativeContext | None = None) -> None:
     """Release a mask handle from mask_open. A freed handle must never
     be stepped again."""
     lib = context.load() if context is not None else load()
-    if not hasattr(lib, "parsanol_mask_free"):
+    free = _typed_fn(lib, "parsanol_mask_free", [ctypes.c_void_p], None)
+    if free is None:
         raise ParsanolError(
             "the loaded libparsanol lacks parsanol_mask_free (rs#530 mask ABI)"
         )
-    free = lib.parsanol_mask_free
-    free.argtypes = [ctypes.c_void_p]
-    free.restype = None
     free(ctypes.c_void_p(handle))
 
 
