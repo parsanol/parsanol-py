@@ -397,9 +397,68 @@ def _prepared_grammar(grammar_json: str, lib: ctypes.CDLL, *,
     return handle
 
 
+# One SHAPE PARSER per (library, handle) — the parse call's binding diet
+# (parsanol-py#169). `parse_shaped_prepared` used to rebuild its call
+# setup on every call: `context.load()`, the `c_void_p(handle)` cell, the
+# two CDLL attribute lookups, and `_take_owned`'s second `load()` with a
+# `c_void_p` of its own for the free. The parser builds all of it once,
+# so a call is one ctypes call into `parsanol_parg_parse_prepared`, the
+# wire's read and UTF-8 decode, and the free. Unlike the mask stepper
+# there is no shared buffer here (every call owns its result), so the key
+# is (library, handle) with no thread component; the closure pins its
+# library (the cache is id-keyed, and a collected library must never hand
+# its id to a fresh one).
+_PARSE_PARSERS: dict[tuple[int, int], object] = {}
+
+
+def _shape_parser(lib: ctypes.CDLL, handle: int):
+    """The prepared-grammar shaped-tree parser for one (library, handle),
+    built once and cached. None when the library lacks the prepared
+    grammar ABI: the caller then takes the un-hoisted path, which reports
+    the missing export exactly as it did before."""
+    key = (id(lib), handle)
+    parser = _PARSE_PARSERS.get(key)
+    if parser is not None:
+        return parser
+    parse = _typed_fn(
+        lib, "parsanol_parg_parse_prepared",
+        [ctypes.c_void_p, ctypes.c_char_p], ctypes.c_void_p,
+    )
+    free = _typed_fn(lib, "parsanol_parg_free", [ctypes.c_void_p], None)
+    if parse is None or free is None:
+        return None
+    handle_p = ctypes.c_void_p(handle)
+
+    def shaped(input_text: str, _pin=lib):
+        # `_pin` keeps the library alive for the id-keyed cache (zero cost
+        # at call time: a default argument). `ctypes.string_at` stays a
+        # per-call module lookup: a caller may patch it (a test injects a
+        # read failure that way), and the free must still run — hence the
+        # try/finally around the read, exactly as `_take_owned` has it.
+        pointer = parse(handle_p, input_text.encode("utf-8"))
+        if not pointer:
+            return None
+        try:
+            text = ctypes.string_at(pointer).decode("utf-8", errors="replace")
+        finally:
+            free(ctypes.c_void_p(pointer))
+        return loads(text)
+
+    _PARSE_PARSERS[key] = shaped
+    return shaped
+
+
+def _loaded_lib(context: NativeContext | None) -> ctypes.CDLL:
+    """The library a call runs through: an already-loaded one is read
+    straight off the context (or the module default) with no re-load."""
+    if context is None:
+        return _lib or load()
+    return context._lib or context.load()
+
+
 def parse_shaped(grammar_json: str, input_text: str, *, context: NativeContext | None = None) -> dict | list | str | None:
     """Shaped (parsanol-shape) tree as Python objects; None on rejection."""
-    lib = context.load() if context is not None else load()
+    lib = _loaded_lib(context)
     handle = _prepared_grammar(grammar_json, lib, context=context)
     if handle is not None:
         return parse_shaped_prepared(handle, input_text, context=context)
@@ -454,7 +513,12 @@ def parse_shaped_prepared(handle: int, input_text: str, *, context: NativeContex
     """`parse_shaped` through a prepared-grammar handle the CALLER owns
     (`packed_entry_handle`, or `parsanol_parg_grammar_prepare`): the
     tree as Python objects, None on rejection."""
-    lib = context.load() if context is not None else load()
+    lib = _loaded_lib(context)
+    parser = _PARSE_PARSERS.get((id(lib), handle))
+    if parser is None:
+        parser = _shape_parser(lib, handle)
+    if parser is not None:
+        return parser(input_text)
     pointer = lib.parsanol_parg_parse_prepared(ctypes.c_void_p(handle), input_text.encode("utf-8"))
     if not pointer:
         return None
