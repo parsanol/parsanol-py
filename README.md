@@ -142,6 +142,31 @@ artifact = PargArtifact.from_path("demo.artifact.pargc")   # or .json
 The format, the C ABI and the measurement:
 [parsanol-rs: docs/PACKED-ARTIFACTS.md](https://github.com/parsanol/parsanol-rs/blob/main/docs/PACKED-ARTIFACTS.md).
 
+### The parse call's cost (measured 2026-12-27)
+
+`artifact.parse(text, entry)` returns the engine's shaped tree as Python
+objects, and the call has two halves:
+
+- **the engine** — the C ABI call (the prepared-grammar handle, called on
+  the engine's per-thread parser worker): ~12 µs of calling-thread CPU at
+  1 KB, plus the worker's own parse;
+- **the Python side** — reading the shaped-tree JSON the ABI returns and
+  flattening it into Python objects with the C JSON scanner
+  (`_json_lite.loads`): **~21 µs for a 1 KB input** (3.5 KB wire, ~50 %
+  of the call) and **~9.2 ms for a 100 KB input** (1.06 MB wire, ~92 % of
+  the call).
+
+The binding's bookkeeping is ~1 µs: one parser per handle (the typed
+`parsanol_parg_parse_prepared`, the handle cell and the free are built
+once), so a call is one ctypes call plus the wire's read, decode, free
+and flatten. The flattening is the wall: a pure-Python decoder over the
+engine's flat-u64 wire is 4–6× slower than the C scanner, and a compiled
+binding over the existing JSON-text ABI saves only the ~3 µs ctypes
+handoff — getting the Python side under 15 µs needs a compiled extension
+plus a binary shaped-tree wire from the engine. Measurements, floors and
+the decomposition:
+[benchmarks/receipts/2026-12-27-parse-call-diet.md](benchmarks/receipts/2026-12-27-parse-call-diet.md).
+
 ## Releases
 
 parsanol is one product on **four runtimes**: **rs** (crates.io +
