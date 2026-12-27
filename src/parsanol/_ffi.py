@@ -822,42 +822,15 @@ def mask_step(handle: int, prefix: str | bytes, *, context: NativeContext | None
     stopping at a NUL. The buffer is freed engine-side before returning.
     `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
     """
-    lib = context.load() if context is not None else load()
-    step = _typed_fn(
-        lib, "parsanol_mask_step",
-        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)],
-        ctypes.c_int,
-    )
+    if context is None:
+        lib = _lib or load()
+    else:
+        lib = context._lib or context.load()
+    key = (id(lib), handle, _thread_id())
+    step = _MASK_STEPPERS.get(key)
     if step is None:
-        raise ParsanolError(
-            "the loaded libparsanol lacks parsanol_mask_step (rs#530 mask ABI)"
-        )
-    data = prefix.encode("utf-8") if isinstance(prefix, str) else prefix
-    step_into = _typed_fn(
-        lib, "parsanol_mask_step_into",
-        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p,
-         ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
-        ctypes.c_int,
-    )
-    if step_into is not None:
-        # parsanol >= 1.8.23 (rs#1079): the wire lands in a buffer this
-        # module keeps, so a step allocates nothing engine- or binding-side.
-        return _mask_step_into(step_into, lib, handle, data, context)
-    out = ctypes.c_void_p()
-    out_len = ctypes.c_size_t()
-    rc = step(ctypes.c_void_p(handle), data, len(data),
-              ctypes.byref(out), ctypes.byref(out_len))
-    if rc != 0:
-        raise ParsanolError(_last_error(context=context)
-                            or f"mask step failed (rc={rc})")
-    try:
-        return ctypes.string_at(out, out_len.value)
-    finally:
-        parsanol_parg_free = _typed_fn(lib, "parsanol_parg_free",
-                                       [ctypes.c_void_p], None)
-        if parsanol_parg_free is not None:
-            parsanol_parg_free(ctypes.c_void_p(out.value))
+        step = _mask_stepper(lib, handle, key, context)
+    return step(prefix.encode("utf-8") if isinstance(prefix, str) else prefix)
 
 
 # PARSANOL_ERROR_BUFFER_TOO_SMALL: the wire needs a longer buffer; the
@@ -868,29 +841,118 @@ _BUFFER_TOO_SMALL = -6
 # a buffer. The 32k-vocabulary wire is 4 KiB; larger vocabularies grow
 # their own buffer once.
 _MASK_BUFFERS: dict[tuple[int, int, int], ctypes.Array] = {}
+# One STEPPER per (library, handle, thread) — rs#1079's binding diet.
+# A step used to rebuild its call setup every time: two argtype lists,
+# a c_void_p / c_size_t / byref / cast of the buffer, the key tuple. The
+# stepper builds all of it once and a step is one ctypes call plus the
+# wire copy. The closure pins its library (the cache is id-keyed, and a
+# collected library must never hand its id to a fresh one).
+_MASK_STEPPERS: dict[tuple[int, int, int], object] = {}
 
 
-def _mask_step_into(step_into, lib: ctypes.CDLL, handle: int, data: bytes,
-                    context: "NativeContext | None") -> bytes:
-    key = (id(lib), handle, _thread_id())
+def _mask_stepper(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
+                  context: "NativeContext | None"):
+    """Build the per-(library, handle, thread) step closure, and cache it.
+
+    Takes the caller-buffer ABI (`parsanol_mask_step_into`, parsanol >=
+    1.8.23) when the library exports it; an older cdylib keeps the
+    allocating `parsanol_mask_step` path with the same per-call setup
+    hoisted out of the closure.
+    """
+    step_into = _typed_fn(
+        lib, "parsanol_mask_step_into",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p,
+         ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+        ctypes.c_int,
+    )
+    if step_into is None:
+        stepper = _mask_stepper_allocating(lib, handle, context)
+    else:
+        stepper = _mask_stepper_into(lib, handle, key, context, step_into)
+    _MASK_STEPPERS[key] = stepper
+    return stepper
+
+
+def _mask_stepper_into(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
+                       context: "NativeContext | None", step_into):
+    handle_p = ctypes.c_void_p(handle)
+    out_len = ctypes.c_size_t()
+    out_len_p = ctypes.cast(ctypes.byref(out_len), ctypes.POINTER(ctypes.c_size_t))
     buf = _MASK_BUFFERS.get(key)
     if buf is None:
         buf = ctypes.create_string_buffer(4096)
         _MASK_BUFFERS[key] = buf
+    buf_p = ctypes.cast(buf, ctypes.c_void_p)
+    cap = len(buf)
+
+    def step(data: bytes, _pin=lib) -> bytes:
+        # `_pin` keeps the library alive for the id-keyed cache (zero cost
+        # at call time: a default argument).
+        nonlocal buf, buf_p, cap
+        if _MASK_BUFFERS.get(key) is not buf:
+            # the cache entry was replaced under us (a caller swapping the
+            # buffer): adopt it, recreating when the entry is gone.
+            buf = _MASK_BUFFERS.get(key)
+            if buf is None:
+                buf = ctypes.create_string_buffer(4096)
+                _MASK_BUFFERS[key] = buf
+            buf_p = ctypes.cast(buf, ctypes.c_void_p)
+            cap = len(buf)
+        rc = step_into(handle_p, data, len(data), buf_p, cap, out_len_p)
+        if rc != 0:
+            if rc != _BUFFER_TOO_SMALL:
+                raise ParsanolError(
+                    _last_error(context=context) or f"mask step failed (rc={rc})"
+                )
+            # the wire needs a longer buffer: grow once and retry in place
+            cap = out_len.value
+            buf = ctypes.create_string_buffer(cap)
+            _MASK_BUFFERS[key] = buf
+            buf_p = ctypes.cast(buf, ctypes.c_void_p)
+            rc = step_into(handle_p, data, len(data), buf_p, cap, out_len_p)
+            if rc != 0:
+                raise ParsanolError(
+                    _last_error(context=context) or f"mask step failed (rc={rc})"
+                )
+        return buf[:out_len.value]
+
+    return step
+
+
+def _mask_stepper_allocating(lib: ctypes.CDLL, handle: int,
+                             context: "NativeContext | None"):
+    """The pre-1.8.23 cdylib: `parsanol_mask_step` allocates the wire and
+    the binding frees it. Same hoisted setup, same returned bytes."""
+    step = _typed_fn(
+        lib, "parsanol_mask_step",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)],
+        ctypes.c_int,
+    )
+    if step is None:
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_mask_step (rs#530 mask ABI)"
+        )
+    free = _typed_fn(lib, "parsanol_parg_free", [ctypes.c_void_p], None)
+    handle_p = ctypes.c_void_p(handle)
+    out = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
-    rc = step_into(ctypes.c_void_p(handle), data, len(data),
-                   ctypes.cast(buf, ctypes.c_void_p), len(buf),
-                   ctypes.byref(out_len))
-    if rc == _BUFFER_TOO_SMALL:
-        buf = ctypes.create_string_buffer(out_len.value)
-        _MASK_BUFFERS[key] = buf
-        rc = step_into(ctypes.c_void_p(handle), data, len(data),
-                       ctypes.cast(buf, ctypes.c_void_p), len(buf),
-                       ctypes.byref(out_len))
-    if rc != 0:
-        raise ParsanolError(_last_error(context=context)
-                            or f"mask step failed (rc={rc})")
-    return buf.raw[:out_len.value]
+    out_p = ctypes.byref(out)
+    out_len_p = ctypes.byref(out_len)
+
+    def run(data: bytes, _pin=lib) -> bytes:
+        rc = step(handle_p, data, len(data), out_p, out_len_p)
+        if rc != 0:
+            raise ParsanolError(
+                _last_error(context=context) or f"mask step failed (rc={rc})"
+            )
+        try:
+            return ctypes.string_at(out, out_len.value)
+        finally:
+            if free is not None:
+                free(ctypes.c_void_p(out.value))
+
+    return run
 
 
 def mask_free(handle: int, *, context: NativeContext | None = None) -> None:
