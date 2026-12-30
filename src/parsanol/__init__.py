@@ -32,6 +32,7 @@ _LAZY_EXPORTS = {
     "canonical_json_rfc8785": (".canonical_gate", "canonical_json"),
     "canonical_sha256": (".canonical_gate", "canonical_sha256"),
     "render_templates": (".writer", "render_templates"),
+    "VmSession": (".session", "VmSession"),
 }
 
 
@@ -83,6 +84,7 @@ __all__ = [
     "ParsanolError", "NativeResourceError",
     "NativeContext",
     "TestRun",
+    "VmSession",
     "apply_bindings",
     "canonical_available",
     "canonical_json",

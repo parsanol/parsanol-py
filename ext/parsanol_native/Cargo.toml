@@ -24,8 +24,13 @@ crate-type = ["cdylib"]
 pyo3-build-config = "0.30.1"
 
 [dependencies]
-pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"] }
+# `parking_lot` enables PyO3's `MutexExt` (`lock_py_attached`): a contended
+# lock detaches from the interpreter while blocking, so a free-threaded
+# CPython global synchronization event never waits on a thread parked on a
+# std mutex (pyo3::sync::MutexExt).
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39", "parking_lot"] }
 parsanol = { path = "../../tmp/engine/parsanol" }
+parking_lot = "0.12"
 
 [profile.release]
 opt-level = 3

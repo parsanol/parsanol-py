@@ -179,6 +179,34 @@ effect a library cannot take) —
 and
 [benchmarks/receipts/2026-12-27-parse-call-diet.md](benchmarks/receipts/2026-12-27-parse-call-diet.md).
 
+### Incremental sessions and free-threaded CPython (measured 2026-12-30)
+
+`parsanol.VmSession` (engine rs#1155, exposed through the compiled
+binding) is an edit-aware bytecode-VM parse session: it keeps the rule-call
+memo and arena across calls, so an edit re-parses only the changed region
+and returns the shaped tree a fresh parse of the edited text produces
+(`stats()["cold"]` reports a fallback cold parse). On the 408 KB ISO
+10303-11 `geometric_model_schema.exp` with the expressir grammar the
+edit's derivation is **9.6 ms against a 642 ms fresh VM parse (~67×)**; the
+end-to-end shaped call is **0.7 s against 1.4 s for a fresh session and
+4.5 s for the public `parse_shaped` path** because the shaped-tree pass
+(re-encode + Parslet transform + Python object build) is still O(n) — the
+engine's rs#1169 incremental-normalize cache lands after 1.8.37. Every
+tree in a 5-edit sequence equals a fresh parse. Measurements, host load
+and the decomposition:
+[benchmarks/receipts/2026-12-30-pyo3-followups.md](benchmarks/receipts/2026-12-30-pyo3-followups.md).
+
+On a **free-threaded CPython** (3.14t) the PyO3 module declares
+`gil_used = false` (`Py_MOD_GIL_NOT_USED`): importing it leaves the GIL
+disabled, and separate parse calls and mask sessions scale across four
+threads (**4.41× parse, 3.63× mask** in the receipt) where the GIL build
+serializes the mask steps. A free-threaded
+build has its own ABI: `vendor_engine.sh` stages the version-specific
+`_native.cpython-314t-<platform>.so` when it is built with a free-threaded
+interpreter, and `ci.yml` has a 3.14t leg. The published abi3 wheels are
+built for the GIL ABI and do not load on free-threaded builds — shipping
+free-threaded wheels is a separate `wheels.yml` matrix.
+
 ## Releases
 
 parsanol is one product on **four runtimes**: **rs** (crates.io +
@@ -201,7 +229,8 @@ incomplete.
 | `parse_recovering` | **works** — the recovery envelope through the C ABI (engine >= 0.18.19) |
 | `schema_version` validation | **works** — absent/null legacy accepted; present must be MAJOR.MINOR.PATCH with major 1 (rs#1007), else `SchemaVersionError` |
 | State atoms / Unicode boundaries | **works** — the engine's portable state atoms and Unicode classes/word boundaries/lookbehind |
-| Incremental sessions | not exposed — the engine's `IncrementalParser` is Rust-only (no C ABI export) |
+| Incremental sessions | **works** — `parsanol.VmSession` (the compiled binding's engine rs#1155 bytecode-VM session): an edit re-parses the changed region and matches a fresh parse; the engine's rs#1169 normalize cache is a follow-up |
+| Free-threaded CPython (3.14t) | **works when built against the free-threaded interpreter** — `Py_MOD_GIL_NOT_USED` declared; parse and mask sessions scale across threads (receipt above). Published abi3 wheels remain GIL-ABI (free-threaded wheels are a separate matrix) |
 | Wheels on PyPI | **published** — platform wheels with the vendored cdylib; a post-publish audit replays the corpus through the wheel installed from PyPI ([ticket 0001](docs/tickets/0001-packaging.md)) |
 
 ## Development

@@ -188,9 +188,25 @@ esac
 # rlib. One extension per platform serves every CPython >= 3.9:
 #   Linux / macOS   src/parsanol/_native.abi3.so
 #   Windows         src/parsanol/_native.pyd
+# A free-threaded interpreter is a different ABI (PyO3 ignores the abi3
+# feature there and builds a version-specific module that declares
+# Py_MOD_GIL_NOT_USED, parsanol-py#183): stage it under the interpreter's
+# own EXT_SUFFIX (e.g. `_native.cpython-314t-darwin.so`) so the importer
+# finds it.
 # The pure-Python ctypes binding in _ffi.py stays the fallback for an
 # install without the extension (sdist) or an engine of another version.
 export PYO3_PYTHON="${PYO3_PYTHON:-$(command -v python3)}"
+python_free_threaded() {
+  "$PYO3_PYTHON" -c 'import sysconfig; print(int(sysconfig.get_config_var("Py_GIL_DISABLED") or 0))' 2>/dev/null || echo 0
+}
+if [ "$(python_free_threaded)" = "1" ]; then
+  native_stage="src/parsanol/_native$("$PYO3_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"
+else
+  case "$os" in
+    MINGW* | MSYS* | CYGWIN*) native_stage="src/parsanol/_native.pyd" ;;
+    *) native_stage="src/parsanol/_native.abi3.so" ;;
+  esac
+fi
 native_manifest="ext/parsanol_native/Cargo.toml"
 native_build() {
   cargo build --manifest-path "$native_manifest" --release "$@"
@@ -255,7 +271,7 @@ case "$os" in
       esac
     fi
     [ -f "$native_out" ] || { echo "native extension build missing: $native_out" >&2; exit 1; }
-    cp "$native_out" src/parsanol/_native.abi3.so
+    cp "$native_out" "$native_stage"
     ;;
 
   Darwin)
@@ -265,7 +281,7 @@ case "$os" in
     lipo -create \
       ext/parsanol_native/target/x86_64-apple-darwin/release/libparsanol_native.dylib \
       ext/parsanol_native/target/aarch64-apple-darwin/release/libparsanol_native.dylib \
-      -output src/parsanol/_native.abi3.so
+      -output "$native_stage"
     ;;
 
   MINGW* | MSYS* | CYGWIN*)
@@ -278,7 +294,7 @@ case "$os" in
       native_out="ext/parsanol_native/target/release/parsanol_native.dll"
     fi
     [ -f "$native_out" ] || { echo "native extension build missing: $native_out" >&2; exit 1; }
-    cp "$native_out" src/parsanol/_native.pyd
+    cp "$native_out" "$native_stage"
     ;;
 
   *)
@@ -287,4 +303,4 @@ case "$os" in
     ;;
 esac
 
-echo "vendored from parsanol-rs @${commit:0,12}: $(ls src/parsanol/lib) + $(ls src/parsanol/_native.*)"
+echo "vendored from parsanol-rs @${commit:0,12}: $(ls src/parsanol/lib) + $native_stage"

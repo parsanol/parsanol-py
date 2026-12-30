@@ -42,15 +42,35 @@ def test_import_pulls_neither_typing_nor_threading_nor_lazy_modules():
     # envelope is decoded through the `_json` C scanner (`_json_lite`), so
     # the `json` package (and `re`, ~4 ms on a cold 3.10 interpreter) is
     # not imported by the load lane either.
-    probe = (
-        "import sys, parsanol\n"
-        "print('|'.join(m for m in ('typing', 'threading', 'json',"
-        " 'parsanol.bindings_artifact', 'parsanol.canonical_gate',"
-        " 'parsanol.writer') if m in sys.modules))\n"
-    )
-    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True)
-    assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == ''
+    #
+    # On CPython 3.13/3.14 the stdlib chain `ctypes` -> `sysconfig` ->
+    # `threading` pulls `threading` before parsanol's own imports run
+    # (`_ffi` binds the ctypes fallback, and a free-threaded 3.14 build is
+    # a load target — parsanol-py#183). Those stdlib imports are the
+    # interpreter's, not the load leg's: subtract the baseline imported by
+    # `import ctypes` alone, and require parsanol to add nothing.
+    names = ('typing', 'threading', 'json',
+             'parsanol.bindings_artifact', 'parsanol.canonical_gate',
+             'parsanol.writer')
+
+    def probe(code: str) -> list[str]:
+        script = (
+            "import sys\n"
+            f"{code}\n"
+            f"print('|'.join(m for m in {names!r} if m in sys.modules))\n"
+        )
+        done = subprocess.run([sys.executable, '-c', script],
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return [name for name in done.stdout.strip().split('|') if name]
+
+    baseline = set(probe('import ctypes'))
+    imported = probe('import parsanol')
+    assert [name for name in imported if name not in baseline] == [], imported
+    assert 'parsanol.bindings_artifact' not in imported
+    assert 'parsanol.canonical_gate' not in imported
+    assert 'parsanol.writer' not in imported
+    assert 'typing' not in imported and 'json' not in imported
 
 
 def test_the_lazy_exports_resolve_on_first_read():
