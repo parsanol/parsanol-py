@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from parsanol import NativeContext, PargArtifact, ParseFailed, ParsanolError, _ffi
-from parsanol._ffi import mask_available, mask_free, mask_open, mask_step
+from parsanol._ffi import mask_advance, mask_available, mask_free, mask_open, mask_step
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 JSON_FIXTURE = FIXTURES / "constrain_json.json"
@@ -552,3 +552,93 @@ def test_the_mask_falls_back_to_ctypes_without_the_extension(monkeypatch) -> Non
     if expected is not None:
         assert wire == expected
     assert wire and any(byte != 0 for byte in wire)
+
+
+def test_the_advance_step_matches_whole_prefix_steps_on_the_compiled_path() -> None:
+    """rs#1168: advancing token by token is the mask at the accumulated
+    prefix — identical to mask_step on the whole prefix at every step, on
+    both the function and the session method, with str and bytes tokens."""
+    require_native()
+    require_mask()
+    native = _ffi._native
+    if not hasattr(native, "mask_advance"):
+        pytest.skip("the compiled binding predates the rs#1168 advance entry")
+    artifact = JSON_FIXTURE.read_text(encoding="utf-8")
+    vocab = bench_vocab(2048)
+    adv = mask_open(artifact, ENTRY, vocab)
+    method = mask_open(artifact, ENTRY, vocab)
+    ref = mask_open(artifact, ENTRY, vocab)
+    try:
+        assert type(adv) is native.MaskSession
+        assert hasattr(adv, "advance")
+        prefix = ""
+        for step, ch in enumerate(DOC[:48]):
+            prefix += ch
+            expected = mask_step(ref, prefix)
+            assert mask_advance(adv, ch) == expected, (step, prefix)
+            assert method.advance(ch) == expected, (step, prefix)
+        # bytes tokens, a multi-character token and the empty token
+        prefix += "true"
+        assert mask_advance(adv, b"true") == mask_step(ref, prefix)
+        assert method.advance(b"true") == mask_step(ref, prefix)
+        assert mask_advance(adv, "") == mask_step(ref, prefix)
+        # rewind through mask_step, then advance from the rewound prefix
+        rewind = '{"key": '
+        assert mask_step(adv, rewind) == mask_step(ref, rewind)
+        assert mask_advance(adv, "1") == mask_step(ref, rewind + "1")
+        # a closed handle raises the same ParsanolError as mask_step
+        mask_free(adv)
+        with pytest.raises(ParsanolError):
+            mask_advance(adv, "1")
+    finally:
+        mask_free(adv)
+        mask_free(method)
+        mask_free(ref)
+
+
+def test_an_advance_on_a_derived_vocabulary_sizes_the_wire_without_moving_the_prefix() -> None:
+    """vocab=None sizes the wire on the first call: the zero-capacity
+    sizing call of the advance path must not consume the token."""
+    require_native()
+    require_mask()
+    native = _ffi._native
+    if not hasattr(native, "mask_advance"):
+        pytest.skip("the compiled binding predates the rs#1168 advance entry")
+    artifact = ISBN_FIXTURE.read_text(encoding="utf-8")
+    adv = mask_open(artifact, "identifier")
+    ref = mask_open(artifact, "identifier")
+    try:
+        assert mask_advance(adv, "ISBN") == mask_step(ref, "ISBN")
+        assert mask_advance(adv, " ") == mask_step(ref, "ISBN ")
+    finally:
+        mask_free(adv)
+        mask_free(ref)
+
+
+def test_the_advance_step_matches_on_the_ctypes_path(monkeypatch) -> None:
+    require_mask()
+    artifact = JSON_FIXTURE.read_text(encoding="utf-8")
+    vocab = bench_vocab(2048)
+    with monkeypatch.context() as patch:
+        patch.setattr(_ffi, "_native", None)
+        handle = mask_open(artifact, ENTRY, vocab)
+        try:
+            assert type(handle) is int
+            lib = _ffi.load()
+            if hasattr(lib, "parsanol_mask_advance_into"):
+                ref = mask_open(artifact, ENTRY, vocab)
+                try:
+                    prefix = ""
+                    for ch in DOC[:24]:
+                        prefix += ch
+                        assert mask_advance(handle, ch) == mask_step(ref, prefix)
+                    prefix += "true"
+                    assert mask_advance(handle, "true") == mask_step(ref, prefix)
+                finally:
+                    mask_free(ref)
+            else:
+                # an older cdylib: the advance entry is named as missing
+                with pytest.raises(ParsanolError, match="parsanol_mask_advance_into"):
+                    mask_advance(handle, "{")
+        finally:
+            mask_free(handle)

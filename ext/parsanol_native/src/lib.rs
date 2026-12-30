@@ -57,6 +57,14 @@ unsafe extern "C" {
         out_cap: usize,
         out_len: *mut usize,
     ) -> c_int;
+    fn parsanol_mask_advance_into(
+        mask: *const c_void,
+        text: *const c_char,
+        len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> c_int;
     fn parsanol_mask_free(mask: *mut c_void);
     fn parsanol_c_last_error() -> *const c_char;
     fn parsanol_version() -> *const c_char;
@@ -1240,9 +1248,11 @@ impl MaskSession {
         py: Python<'py>,
         prefix: &Bound<'py, PyAny>,
         wire_len: Option<usize>,
+        advance: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        // The prefix as bytes: a str is UTF-8 encoded (the same strict
-        // encode the ctypes path does), bytes are borrowed in place.
+        // The prefix (or, on the advance path, the chosen token) as bytes: a
+        // str is UTF-8 encoded (the same strict encode the ctypes path
+        // does), bytes are borrowed in place.
         let mut _encoded: Option<Bound<'py, PyBytes>> = None;
         let (text_pointer, text_length): (*const c_char, usize) =
             if let Ok(text) = prefix.cast::<PyString>() {
@@ -1254,7 +1264,11 @@ impl MaskSession {
                 let (pointer, length) = bytes_view(py, bytes)?;
                 (pointer as *const c_char, length)
             } else {
-                return Err(PyTypeError::new_err("prefix must be str or bytes"));
+                return Err(PyTypeError::new_err(if advance {
+                    "token must be str or bytes"
+                } else {
+                    "prefix must be str or bytes"
+                }));
             };
 
         let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -1268,9 +1282,12 @@ impl MaskSession {
         let mut out_len: usize = 0;
         if guard.wire_len == 0 {
             // Size the wire once (the wire length is fixed per session: the
-            // session's trie word count); a wrong hint retries below.
+            // session's trie word count); a wrong hint retries below. On the
+            // advance path a zero-capacity call only reports the length and
+            // does not move the prefix (rs#1168).
             let rc = unsafe {
-                parsanol_mask_step_into(
+                mask_call(
+                    advance,
                     raw as *const c_void,
                     text_pointer,
                     text_length,
@@ -1286,21 +1303,33 @@ impl MaskSession {
         }
         let mut capacity = guard.wire_len;
         for _ in 0..3 {
-            let mut rc: c_int = 0;
             let mut written: usize = 0;
-            let bytes = PyBytes::new_with(py, capacity, |buffer| {
-                rc = unsafe {
-                    parsanol_mask_step_into(
-                        raw as *const c_void,
-                        text_pointer,
-                        text_length,
-                        buffer.as_mut_ptr(),
-                        buffer.len(),
-                        &mut written,
-                    )
-                };
-                Ok(())
-            })?;
+            // The wire buffer is `PyBytes_FromStringAndSize(NULL, n)`: the C
+            // API leaves those bytes uninitialised and the engine zeroes and
+            // fills the wire in place — no second zero-fill of the buffer
+            // (rs#1168; `PyBytes::new_with` zeroed it before the engine did).
+            let pointer =
+                unsafe { ffi::PyBytes_FromStringAndSize(ptr::null(), capacity as ffi::Py_ssize_t) };
+            if pointer.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: a fresh owned reference to a bytes object of `capacity`
+            // bytes; the engine writes the whole wire (or the iteration is
+            // dropped on a short/unstable answer, never exposed to Python).
+            let bytes: Bound<'py, PyBytes> =
+                unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
+            let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
+            let rc = unsafe {
+                mask_call(
+                    advance,
+                    raw as *const c_void,
+                    text_pointer,
+                    text_length,
+                    buffer,
+                    capacity,
+                    &mut written,
+                )
+            };
             if rc == 0 && written == capacity {
                 guard.wire_len = capacity;
                 return Ok(bytes);
@@ -1317,6 +1346,25 @@ impl MaskSession {
             return Err(mask_step_error(py, rc));
         }
         Err(raise_parsanol(py, "mask step failed: unstable wire length".into()))
+    }
+}
+
+/// One engine call: the whole-prefix step (`step_into`), or the incremental
+/// token advance (`advance_into`, rs#1168).
+#[inline]
+unsafe fn mask_call(
+    advance: bool,
+    mask: *const c_void,
+    text: *const c_char,
+    len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> c_int {
+    if advance {
+        unsafe { parsanol_mask_advance_into(mask, text, len, out_buf, out_cap, out_len) }
+    } else {
+        unsafe { parsanol_mask_step_into(mask, text, len, out_buf, out_cap, out_len) }
     }
 }
 
@@ -1343,7 +1391,19 @@ impl MaskSession {
         py: Python<'py>,
         prefix: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.step_with_hint(py, prefix, None)
+        self.step_with_hint(py, prefix, None, false)
+    }
+
+    /// Append the chosen token's text to the session's own prefix and return
+    /// the next-step mask at the extended prefix — the same wire as
+    /// `step(previous_prefix + token)`, with only the token touched per step
+    /// (rs#1168: flat in the prefix length).
+    fn advance<'py>(
+        &self,
+        py: Python<'py>,
+        token: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.step_with_hint(py, token, None, true)
     }
 
     /// Release the engine session. Idempotent.
@@ -1391,7 +1451,81 @@ fn mask_step<'py>(
     session: &Bound<'py, MaskSession>,
     prefix: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    session.borrow().step_with_hint(py, prefix, None)
+    session.borrow().step_with_hint(py, prefix, None, false)
+}
+
+/// Advance a mask session by one chosen token: thin wrapper over
+/// [`MaskSession::advance`] (rs#1168).
+#[pyfunction]
+fn mask_advance<'py>(
+    py: Python<'py>,
+    session: &Bound<'py, MaskSession>,
+    token: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    session.borrow().step_with_hint(py, token, None, true)
+}
+
+/// Hand a handle the extension does not own (the cdylib's opaque pointer
+/// integer, on the ctypes path) back to the Python fallback
+/// `parsanol._ffi.<name>` — the slow path only.
+fn call_ctypes_fallback<'py>(
+    py: Python<'py>,
+    name: &str,
+    handle: &Bound<'py, PyAny>,
+    text: &Bound<'py, PyAny>,
+    context: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let module = py.import("parsanol._ffi")?;
+    let fallback = module.getattr(name)?;
+    let kwargs = pyo3::types::PyDict::new(py);
+    if let Some(ctx) = context {
+        kwargs.set_item("context", ctx)?;
+    }
+    let out = fallback.call((handle, text), Some(&kwargs))?;
+    Ok(out.unbind())
+}
+
+/// `_ffi.mask_step` as the official callers see it (rs#1168): a compiled
+/// `MaskSession` steps here in one vectorcall — no Python wrapper frame and
+/// no per-step handle-type lookup in Python — and any other handle is handed
+/// to `parsanol._ffi._mask_step_ctypes` unchanged.
+///
+/// The next-step token bitmask at `prefix` (the consumed text so far), in
+/// the llguidance wire format: bit i of word i/32 (packed little-endian u32
+/// words) = token i allowed, as Python `bytes`.
+#[pyfunction]
+#[pyo3(signature = (handle, prefix, *, context=None))]
+fn mask_step_dispatch<'py>(
+    py: Python<'py>,
+    handle: &Bound<'py, PyAny>,
+    prefix: &Bound<'py, PyAny>,
+    context: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Ok(session) = handle.cast::<MaskSession>() {
+        let out = session.borrow().step_with_hint(py, prefix, None, false)?;
+        return Ok(out.into_any().unbind());
+    }
+    call_ctypes_fallback(py, "_mask_step_ctypes", handle, prefix, context)
+}
+
+/// `_ffi.mask_advance` as the official callers see it (rs#1168) — the
+/// [`mask_step_dispatch`] shape for the incremental token step.
+///
+/// Append the chosen token's text to the session's own prefix and return the
+/// next-step token bitmask at the extended prefix, as Python `bytes`.
+#[pyfunction]
+#[pyo3(signature = (handle, token, *, context=None))]
+fn mask_advance_dispatch<'py>(
+    py: Python<'py>,
+    handle: &Bound<'py, PyAny>,
+    token: &Bound<'py, PyAny>,
+    context: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    if let Ok(session) = handle.cast::<MaskSession>() {
+        let out = session.borrow().step_with_hint(py, token, None, true)?;
+        return Ok(out.into_any().unbind());
+    }
+    call_ctypes_fallback(py, "_mask_advance_ctypes", handle, token, context)
 }
 
 /// Release a mask session: thin wrapper over [`MaskSession::close`].
@@ -1409,6 +1543,9 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(parse_shaped, module)?)?;
     module.add_function(wrap_pyfunction!(mask_open, module)?)?;
     module.add_function(wrap_pyfunction!(mask_step, module)?)?;
+    module.add_function(wrap_pyfunction!(mask_advance, module)?)?;
+    module.add_function(wrap_pyfunction!(mask_step_dispatch, module)?)?;
+    module.add_function(wrap_pyfunction!(mask_advance_dispatch, module)?)?;
     module.add_function(wrap_pyfunction!(mask_free, module)?)?;
     module.add_function(wrap_pyfunction!(engine_version, module)?)?;
     module.add_function(wrap_pyfunction!(shutdown_parser_worker, module)?)?;

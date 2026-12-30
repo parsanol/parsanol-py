@@ -22,6 +22,18 @@ try:
 except (ImportError, OSError):  # pragma: no cover - the ctypes fallback
     _native = None
 
+# The compiled binding's mask fast-path handles (rs#1168): resolved once at
+# import so a native step is one call — no `_native.MaskSession` attribute
+# lookup and no bound-method lookup per step. `mask_advance` exists from the
+# rs#1168 engine ABI on; an older extension leaves it None (the ctypes path
+# answers, or names the missing export). Tests flip `_ffi._native` to None to
+# force the ctypes path; the fast path tests `_native is not None` for that.
+_MASK_SESSION = _native.MaskSession if _native is not None else None
+_MASK_NATIVE_STEP = _native.mask_step if _native is not None else None
+_MASK_NATIVE_ADVANCE = (
+    getattr(_native, "mask_advance", None) if _native is not None else None
+)
+
 # A mask handle: the compiled binding's session object (MaskSession), or
 # the cdylib's opaque pointer integer on the ctypes path.
 MaskHandle = object
@@ -970,19 +982,11 @@ def mask_open(artifact_json: str, entry: str | None = None,
     return handle
 
 
-def mask_step(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
-    """The next-step token bitmask at `prefix` (the consumed text so
-    far), in the llguidance wire format: bit i of word i/32 (packed
-    little-endian u32 words) = token i allowed. The bytes legitimately
-    contain interior NULs — this returns the exact wire length, never
-    stopping at a NUL. The buffer is freed engine-side before returning.
-    `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
-    """
-    if _native is not None and type(handle) is _native.MaskSession:
-        try:
-            return handle.step(prefix)
-        except _native.NativeError as error:
-            raise ParsanolError(str(error)) from None
+def _mask_step_ctypes(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
+    """The ctypes path of `mask_step`: the cdylib's caller-buffer stepper
+    (or the allocating ABI of an older cdylib), one closure per (library,
+    handle, thread). Also the fallback the compiled binding calls for a
+    handle it does not own."""
     if context is None:
         lib = _lib or load()
     else:
@@ -992,6 +996,74 @@ def mask_step(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext
     if step is None:
         step = _mask_stepper(lib, handle, key, context)
     return step(prefix.encode("utf-8") if isinstance(prefix, str) else prefix)
+
+
+def _mask_advance_ctypes(handle: MaskHandle, token: str | bytes, *, context: NativeContext | None = None) -> bytes:
+    """The ctypes path of `mask_advance` (rs#1168): the cdylib's
+    `parsanol_mask_advance_into` stepper; the fallback for a handle the
+    compiled binding does not own."""
+    if context is None:
+        lib = _lib or load()
+    else:
+        lib = context._lib or context.load()
+    key = (id(lib), handle, _thread_id())
+    advance = _MASK_ADVANCERS.get(key)
+    if advance is None:
+        advance = _mask_advancer(lib, handle, key, context)
+    return advance(token.encode("utf-8") if isinstance(token, str) else token)
+
+
+if _native is not None and hasattr(_native, "mask_step_dispatch"):
+    # The compiled binding's module function is the public entry (rs#1168):
+    # one vectorcall into the extension for a session handle — no Python
+    # wrapper frame and no handle-type lookup per step; any other handle is
+    # handed to `_mask_step_ctypes` by the extension.
+    mask_step = _native.mask_step_dispatch
+else:
+    def mask_step(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
+        """The next-step token bitmask at `prefix` (the consumed text so
+        far), in the llguidance wire format: bit i of word i/32 (packed
+        little-endian u32 words) = token i allowed. The bytes legitimately
+        contain interior NULs — this returns the exact wire length, never
+        stopping at a NUL. The buffer is freed engine-side before returning.
+        `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
+        """
+        if _native is not None and type(handle) is _MASK_SESSION:
+            try:
+                return _MASK_NATIVE_STEP(handle, prefix)
+            except _native.NativeError as error:
+                raise ParsanolError(str(error)) from None
+        return _mask_step_ctypes(handle, prefix, context=context)
+
+
+if _native is not None and hasattr(_native, "mask_advance_dispatch"):
+    mask_advance = _native.mask_advance_dispatch
+else:
+    def mask_advance(handle: MaskHandle, token: str | bytes, *, context: NativeContext | None = None) -> bytes:
+        """Append the chosen token's text to the session's own prefix and
+        return the next-step token bitmask at the extended prefix (rs#1168):
+        the same bytes `mask_step(handle, previous_prefix + token)` returns, in
+        the same llguidance wire format. Only the token crosses per step — the
+        prefix is the session's, so the step is flat in the prefix length (a
+        token-by-token generation is not quadratic in the prefix).
+
+        The session's prefix is the artifact of its whole history: call
+        `mask_step(handle, prefix)` to rewind to a (possibly shorter) prefix;
+        advancing from the rewound prefix extends that one. A failed call
+        (invalid UTF-8, a closed handle, a missing export) leaves the prefix
+        unchanged.
+        """
+        if _native is not None and type(handle) is _MASK_SESSION:
+            if _MASK_NATIVE_ADVANCE is not None:
+                try:
+                    return _MASK_NATIVE_ADVANCE(handle, token)
+                except _native.NativeError as error:
+                    raise ParsanolError(str(error)) from None
+            raise ParsanolError(
+                "the loaded parsanol._native lacks mask_advance "
+                "(rs#1168 mask advance ABI)"
+            )
+        return _mask_advance_ctypes(handle, token, context=context)
 
 
 # PARSANOL_ERROR_BUFFER_TOO_SMALL: the wire needs a longer buffer; the
@@ -1009,6 +1081,9 @@ _MASK_BUFFERS: dict[tuple[int, int, int], ctypes.Array] = {}
 # wire copy. The closure pins its library (the cache is id-keyed, and a
 # collected library must never hand its id to a fresh one).
 _MASK_STEPPERS: dict[tuple[int, int, int], object] = {}
+# The per-(library, handle, thread) incremental advancers (rs#1168), the
+# same shape as `_MASK_STEPPERS` around `parsanol_mask_advance_into`.
+_MASK_ADVANCERS: dict[tuple[int, int, int], object] = {}
 
 
 def _mask_stepper(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
@@ -1036,6 +1111,36 @@ def _mask_stepper(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
 
 def _mask_stepper_into(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
                        context: "NativeContext | None", step_into):
+    return _mask_into_stepper(handle, key, context, step_into)
+
+
+def _mask_advancer(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
+                   context: "NativeContext | None"):
+    """Build the per-(library, handle, thread) incremental advancer (rs#1168)
+    around the cdylib's `parsanol_mask_advance_into` (engine >= 1.8.37).
+    A short buffer is refused without moving the session's prefix, so the
+    grow-and-retry below is safe for the advance as it is for the step."""
+    advance_into = _typed_fn(
+        lib, "parsanol_mask_advance_into",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p,
+         ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+        ctypes.c_int,
+    )
+    if advance_into is None:
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_mask_advance_into "
+            "(rs#1168 mask advance ABI)"
+        )
+    advancer = _mask_into_stepper(handle, key, context, advance_into)
+    _MASK_ADVANCERS[key] = advancer
+    return advancer
+
+
+def _mask_into_stepper(handle: int, key: tuple[int, int, int],
+                       context: "NativeContext | None", call):
+    """The caller-buffer stepper shared by `mask_step` (`step_into`) and
+    `mask_advance` (`advance_into`): one ctypes call per step plus the wire
+    copy, over one buffer per (library, handle, thread)."""
     handle_p = ctypes.c_void_p(handle)
     out_len = ctypes.c_size_t()
     out_len_p = ctypes.cast(ctypes.byref(out_len), ctypes.POINTER(ctypes.c_size_t))
@@ -1046,9 +1151,9 @@ def _mask_stepper_into(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
     buf_p = ctypes.cast(buf, ctypes.c_void_p)
     cap = len(buf)
 
-    def step(data: bytes, _pin=lib) -> bytes:
-        # `_pin` keeps the library alive for the id-keyed cache (zero cost
-        # at call time: a default argument).
+    def step(data: bytes, _call=call) -> bytes:
+        # `_call` keeps the typed function (and its library) alive for the
+        # id-keyed cache (zero cost at call time: a default argument).
         nonlocal buf, buf_p, cap
         if _MASK_BUFFERS.get(key) is not buf:
             # the cache entry was replaced under us (a caller swapping the
@@ -1059,7 +1164,7 @@ def _mask_stepper_into(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
                 _MASK_BUFFERS[key] = buf
             buf_p = ctypes.cast(buf, ctypes.c_void_p)
             cap = len(buf)
-        rc = step_into(handle_p, data, len(data), buf_p, cap, out_len_p)
+        rc = _call(handle_p, data, len(data), buf_p, cap, out_len_p)
         if rc != 0:
             if rc != _BUFFER_TOO_SMALL:
                 raise ParsanolError(
@@ -1070,7 +1175,7 @@ def _mask_stepper_into(lib: ctypes.CDLL, handle: int, key: tuple[int, int, int],
             buf = ctypes.create_string_buffer(cap)
             _MASK_BUFFERS[key] = buf
             buf_p = ctypes.cast(buf, ctypes.c_void_p)
-            rc = step_into(handle_p, data, len(data), buf_p, cap, out_len_p)
+            rc = _call(handle_p, data, len(data), buf_p, cap, out_len_p)
             if rc != 0:
                 raise ParsanolError(
                     _last_error(context=context) or f"mask step failed (rc={rc})"
