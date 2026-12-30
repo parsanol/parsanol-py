@@ -642,3 +642,26 @@ def test_the_advance_step_matches_on_the_ctypes_path(monkeypatch) -> None:
                     mask_advance(handle, "{")
         finally:
             mask_free(handle)
+
+
+def test_the_binary_wire_matches_the_json_wire(monkeypatch) -> None:
+    """The compiled parse door serves the engine's binary shaped-tree wire
+    (rs#1172); its tree, its refusals and the artifact/ctypes paths stay
+    equal to the JSON wire's (the 1.8.36 path, kept as `parse_shaped_json`)."""
+    require_native()
+    artifact = PargArtifact(JSON_FIXTURE.read_text(encoding="utf-8"))
+    grammar = artifact._grammar_json(ENTRY)
+    accepted = ["[]", "{}", DOC, "0", "[1, 2.5, -3, true, false, null]",
+                "[" * 40 + "1" + "]" * 40, '{"k": "héllo 🙂"}']
+    for text in accepted:
+        binary = _ffi._native.parse_shaped(grammar, text)
+        json_wire = _ffi._native.parse_shaped_json(grammar, text)
+        assert binary == json_wire, text
+        assert binary == artifact.parse(text, ENTRY), text
+    for text in ("{", "[1,", "nope"):
+        assert _ffi._native.parse_shaped(grammar, text) is None
+        assert _ffi._native.parse_shaped_json(grammar, text) is None
+    compiled_wire = _ffi.failure_wire(artifact._grammar_json(ENTRY), "{")
+    with monkeypatch.context() as patch:
+        patch.setattr(_ffi, "_native", None)
+        assert _ffi.failure_wire(grammar, "{") == compiled_wire

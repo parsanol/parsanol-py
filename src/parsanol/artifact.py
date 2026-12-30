@@ -423,6 +423,9 @@ class PargArtifact:
         the FFI crossing at 1.2 us). The wire is only a transport
         encoding, so the cached text is the same string every time.
         """
+        cached = self._grammar_wire.get(entry)
+        if cached is not None:
+            return cached
         if self.is_packed:
             self._envelope_text()  # the bodies live outside the small envelope
         name, _ = self._entry(entry)
@@ -441,7 +444,7 @@ class PargArtifact:
 
     def parse(self, input_text: str, entry: str | None = None):
         """Shaped tree (Python objects) or raises ParseFailed."""
-        if self.is_packed:
+        if self._packed:
             view = self._packed_native_view()
             if view is not None and type(input_text) is str:
                 name, _ = self._entry(entry)
@@ -455,8 +458,31 @@ class PargArtifact:
             if shaped is None:
                 raise ParseFailed(self._native.failure_wire_prepared(handle, input_text))
             return shaped
-        grammar_json = self._grammar_json(entry)
-        shaped = self._native.parse_shaped(grammar_json, input_text)
+        grammar_json = self._grammar_wire.get(entry)
+        if grammar_json is None:
+            grammar_json = self._grammar_json(entry)
+        direct = _ffi._native
+        if (self._native is _ffi and direct is not None
+                and type(input_text) is str and type(grammar_json) is str):
+            # The same gate as `_ffi.parse_shaped` (default context, linked
+            # engine matching the loaded library): call the extension's
+            # `parse_shaped` without the wrapper frame on the hot path.
+            version = _ffi._version
+            if version is None:
+                _ffi.load()
+                version = _ffi._version
+            native_version = _ffi._NATIVE_ENGINE_VERSION
+            if native_version is None:
+                native_version = _ffi._native_engine_version()
+            if version == native_version:
+                try:
+                    shaped = direct.parse_shaped(grammar_json, input_text)
+                except direct.NativeError as error:
+                    raise _ffi.ParsanolError(str(error)) from None
+            else:
+                shaped = self._native.parse_shaped(grammar_json, input_text)
+        else:
+            shaped = self._native.parse_shaped(grammar_json, input_text)
         if shaped is None:
             raise ParseFailed(self._native.failure_wire(grammar_json, input_text))
         return shaped
