@@ -117,7 +117,8 @@ def test_edits_reuse_the_memo_and_match_a_fresh_parse() -> None:
 
 def test_multibyte_edits_shift_slice_offsets_like_a_fresh_parse() -> None:
     """Edits whose prefix contains multi-byte UTF-8 characters shift the
-    cached re-encoded/normalized slices by their byte delta; every tree
+    cached normalized slices by their byte delta (the engine's
+    `NormalizeCache` over the session arena); every tree
     (offset/length/line/column included) equals the fresh parse."""
     require_session()
     artifact = json_artifact()
@@ -163,10 +164,10 @@ def test_the_edit_alias_matches_parse_with_edit() -> None:
 
 def test_duplicate_capture_labels_shape_like_a_fresh_parse() -> None:
     """`{"a": "b"}` parses both the object key and the string value under
-    the JSON grammar's `string` capture: the walker's shape is a
-    last-wins member hash while the VM's raw tree dedupes capture keys.
-    The session re-encodes the raw derivation for the shape pass, so the
-    session tree equals the fresh parse tree — before and after edits."""
+    the JSON grammar's `string` capture: with rs#1188 both paths intern
+    capture keys canonically and a sequence of sibling hashes merges
+    last-wins, so the engine `VmSession::normalize` tree equals the fresh
+    parse tree — before and after edits."""
     require_session()
     artifact = json_artifact()
     session = VmSession(artifact, ENTRY)

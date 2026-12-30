@@ -2,15 +2,17 @@
 
 Issue `parsanol/parsanol-py#183` (item 2: free-threaded CPython; item 3:
 `VmSession` exposure; item 1, the incremental mask stepper, shipped in
-#184). Engine: the pinned `parsanol-rs` `36de076a` (release 1.8.38 —
-rs#1155 `VmSession`, rs#1168 `mask_advance_into`, rs#1169 incremental
-normalize cache, rs#1172 binary shaped-tree wire). PyO3 0.30.1,
+#184) and `parsanol/parsanol-py#188` (the shape path moved to the engine's
+`VmSession::normalize`). Engine: the pinned `parsanol-rs` `b1f612c` (release
+1.8.39 — rs#1155 `VmSession`, rs#1168 `mask_advance_into`, rs#1169
+incremental normalize cache, rs#1172 binary shaped-tree wire, rs#1188
+canonical key interning and last-wins sibling merge). PyO3 0.30.1,
 `abi3-py39`.
 
-Host: shared macOS 23.1.0, Apple M1 Max (10 cores); other sessions kept
-the host under heavy load throughout (**load average ~60–110**; `uptime`
-recorded beside every table). CPython 3.14.11 free-threaded (uv venv),
-CPython 3.14.6 (Homebrew, GIL) and CPython 3.10.5 (venv, GIL).
+Host: shared macOS 23.1.0, Apple M1 Max (10 cores); other sessions loaded
+the host throughout (the load average is recorded beside every table).
+CPython 3.14.11 free-threaded (uv venv), CPython 3.14.6 (Homebrew, GIL)
+and CPython 3.10.5 (venv, GIL).
 
 ## VmSession: an edit re-parses and re-shapes only the changed region
 
@@ -19,51 +21,42 @@ CPython 3.14.6 (Homebrew, GIL) and CPython 3.10.5 (venv, GIL).
 408,260-byte ISO 10303-11 schema
 (`geometric_model_schema.exp`) with the expressir grammar
 (`expressir_artifact_entry_grammar.json`, 182,826 B): CPython 3.10.5
-(GIL), engine 1.8.38, load 59.2 83.9 61.7, medians.
+(GIL), engine 1.8.39, load 30.4 25.0 23.5, medians.
 
 | leg | call | derivation (`last_derive_us`) | shape (`last_shape_us`) | Python build (`last_build_us`) |
 |---|---:|---:|---:|---:|
-| session open (decode + bytecode compile) | 171 ms | — | — | — |
-| cold `parse` | 590 ms | 215 ms | 350 ms | 19 ms |
-| `parse_with_edit` (insert 23 B comment mid-document) | **52 ms** | **5.52 ms** | **2.1 ms** | 36 ms |
-| fresh `VmSession.parse` of the edited text | 626 ms | 246 ms | 358 ms | 20 ms |
-| public `_ffi.parse_shaped(grammar, edited)` | 2,280 ms | — | — | — |
+| session open (decode + bytecode compile) | 141 ms | — | — | — |
+| cold `parse` | 261 ms | 162 ms | 87 ms | 9 ms |
+| `parse_with_edit` (insert 23 B comment mid-document) | **15 ms** | **3.39 ms** | **0.2 ms** | 8 ms |
+| fresh `VmSession.parse` of the edited text | 257 ms | 159 ms | 89 ms | 8 ms |
+| public `_ffi.parse_shaped(grammar, edited)` | 810 ms | — | — | — |
 
-- Derivation: **5.52 ms vs 246 ms fresh (~45×)**; shape pass: **2.1 ms vs
-  358 ms fresh (~170×)**; end-to-end **12.04×** (626 / 52 ms). The edit's
-  remaining time is the O(n) Python object build (36 ms). 103,752 memo
+- Derivation: **3.39 ms vs 159 ms fresh (~47×)**; shape pass: **0.2 ms vs
+  89 ms fresh (~450×)**; end-to-end **16.79×** (257 / 15 ms). The edit's
+  remaining time is the O(n) Python object build (8 ms). 103,752 memo
   entries on the cold parse; `cold` false and `hits`/`stores`/
   `kept_prefix`+`shifted_suffix` non-zero on the edit.
-- Incremental shape: cold parse `normalize 30,051 hits / 487,629 misses`;
-  the edit `normalize 720 hits / 372 misses`. The persistent scratch
-  arena is reset on a cold parse, a session compaction, a rejected input,
-  or when its pools exceed 4× the live session arena + 65,536 entries.
+- The shape pass is the engine's own incremental `VmSession::normalize`
+  (rs#1169 `NormalizeCache`, keyed by raw container identity over the
+  session arena): cold parse `normalize 30,051 hits / 465,876 misses`; the
+  edit `normalize 720 hits / 372 misses` (`normalize_hits` /
+  `normalize_misses` come from `VmSession::normalize_stats()`).
 - A 5-edit sequence on one session (insert comments at different offsets)
   returned the identical tree to a fresh parse at **every** step; edit
-  call median **93 ms** (derivation 4.09 ms, shape 1.5 ms, normalize 720
+  call median **16 ms** (derivation 3.65 ms, shape 0.2 ms, normalize 720
   hits / 255 misses at the last step), compactions 0.
-- Why the engine `NormalizeCache` runs over the walker-layout re-encode
-  (not directly on the engine `VmSession::normalize`): the engine's
-  `normalize` transforms the VM raw tree, whose capture keys are interned
-  per program (`intern_string_index`, deduped), while the fresh parse
-  path (`PortableParser` + `to_parslet_compatible`, what
-  `PargArtifact.parse` / `parse_shaped` use) stores each hash key as a
-  fresh string-pool entry (`store_hash` does not register keys), and the
-  transform's sequence repetition detection compares key pool indexes.
-  Probed against 1.8.38 on `{"a": "b"}` over the JSON grammar: the walker
-  tree is the merged member hash (`string` slice `"a"` then `"b"`,
-  last-wins), while `VmSession::normalize` yields the repetition array
-  `{"object":{"member":[{"string":...},str:"",slice:":",slice:" ",{"string":...}]}}`.
-  Switching to `session.normalize` alone would therefore break the Python
-  parity tests. The binding keeps the walker-layout re-encode, makes it
-  incremental with a cache keyed by raw VM container identity
-  (`(pool_index, length, kind)` -> re-encoded node in the persistent
-  scratch arena; the engine's session keeps untouched containers at the
-  same identity across an edit), shifts the scratch arena's `InputRef`s by
-  the edit delta (`AstArena::shift_input_refs`, the same call the engine
-  makes), and drives the engine's `NormalizeCache` over the re-encoded
-  tree. Every fixture accept case, the edit sequence, the multibyte-edit
-  case and the 408 KB schema compare equal to a fresh parse.
+- Parity with the fresh parse path (`PargArtifact.parse` / `parse_shaped`)
+  is guaranteed by engine rs#1188: `store_hash` interns capture keys
+  canonically and a sequence of sibling hashes merges last-wins, so the VM
+  raw key layout and the walker's agree and the old duplicate-key
+  repetition heuristic is gone. (On 1.8.38 / `36de076a`, which predates
+  rs#1188, `VmSession::normalize` diverged from the walker on duplicate
+  capture labels — `{"a": "b"}` shaped to a repetition array — and #187
+  carried a binding-side walker-layout re-encode in front of the engine
+  `NormalizeCache`. #188 removed that re-encode: the session now calls
+  `VmSession::normalize(input)` directly.) Every fixture accept case, the
+  edit sequence, the multibyte-edit case and the 408 KB schema compare
+  equal to a fresh parse.
 
 ## Free-threaded CPython (3.14t)
 
@@ -95,18 +88,17 @@ call overhead.
 
 | interpreter | parse 1-thread / 4-thread (medians) | parse speedup | mask 1-thread / 4-thread (medians) | mask speedup |
 |---|---:|---:|---:|---:|
-| **3.14.11 free-threaded** (load 84.0 85.5 64.4) | 3,172 / 758 ms | **4.16×** | 3,549 / 893 ms | **4.13×** |
-| 3.14.6 GIL (load 81.8 84.9 66.6) | 1,283 / 342 ms | 3.65× | 1,647 / 1,378 ms | 1.12× |
-| 3.10.5 GIL (load 89.0 86.6 66.1) | 2,107 / 451 ms | 4.17× | 1,802 / 1,332 ms | 1.27× |
+| **3.14.11 free-threaded** (load 27.9 24.8 23.5) | 579 / 186 ms | **3.07×** | 978 / 266 ms | **3.68×** |
+| 3.14.6 GIL (load 25.9 24.5 23.4) | 575 / 192 ms | 3.00× | 985 / 973 ms | 1.01× |
+| 3.10.5 GIL (load 26.2 24.7 23.5) | 597 / 205 ms | 3.16× | 1,096 / 1,117 ms | 0.98× |
 
-Reading: on free-threaded CPython both lanes clear the ≥3× four-thread
-acceptance (parse 4.16×, mask 4.13×) even on a host at load ~64–85; the
-absolute medians are inflated by external host load, the interleaved
-ratios are the figure. On the GIL builds the parse lane still scales
-because the engine call detaches; the mask lane holds the GIL per step
-and shows ~1.1–1.3× (serialized). The free-threaded leg is the direct
-measurement: 4-thread wall time against 1-thread wall time in the same
-interleaved rounds.
+Reading (engine 1.8.39, load ~23–28): the free-threaded leg clears the ≥3×
+four-thread acceptance on both lanes (parse 3.07×, mask 3.68×). The parse
+lane scales ~3.0–3.2× on every interpreter because the engine parse runs
+detached from the interpreter; the mask lane holds the GIL per step on the
+GIL builds and is serialized (1.01× / 0.98×) against 3.68× free-threaded.
+The free-threaded leg is the direct measurement: 4-thread wall time
+against 1-thread wall time in the same interleaved rounds.
 
 ## Tests
 
@@ -124,7 +116,7 @@ interleaved rounds.
   `ctypes -> sysconfig -> threading` baseline on 3.13/3.14 before
   requiring parsanol's import to add nothing.
 
-Suites (engine 1.8.38): full `pytest tests -q` on 3.10.5 (GIL)
+Suites (engine 1.8.39): full `pytest tests -q` on 3.10.5 (GIL)
 **209 passed, 9 skipped**; on 3.14.11 free-threaded **212 passed,
 6 skipped**.
 
@@ -132,12 +124,15 @@ Suites (engine 1.8.38): full `pytest tests -q` on 3.10.5 (GIL)
 
 - `ext/parsanol_native/src/lib.rs`: `VmSession` pyclass (compile once,
   `parse`, `parse_with_edit`/`edit`, `stats`, `close`, properties,
-  `gil_used = false`), incremental `reencode_for_shape` (raw-identity
-  cache) + engine `NormalizeCache` over a persistent scratch arena +
-  direct shaped-AST-to-Python build with a newline table, `parking_lot` +
-  `lock_py_attached` on all Python-attached locks (including the PSW1
-  string/plan caches merged from #186), `catch_unwind` around grammar
-  decode/compile.
+  `gil_used = false`), the shape pass through the engine's
+  `VmSession::normalize` (rs#1169; `normalize_stats()` for
+  `normalize_hits`/`normalize_misses`) + direct shaped-AST-to-Python
+  build with a newline table, `parking_lot` + `lock_py_attached` on all
+  Python-attached locks (including the PSW1 string/plan caches merged
+  from #186), `catch_unwind` around grammar decode/compile. #188 removed
+  the binding-side walker-layout re-encode (`reencode_for_shape`,
+  `ReencodeKey`, the scratch arena) once the 1.8.39 pin carried rs#1188;
+  the normalized tree is read from the session arena.
 - `src/parsanol/session.py`, `src/parsanol/__init__.py`: public
   `VmSession` wrapper and lazy export; `stats()` reports
   `normalize_hits` / `normalize_misses`.
@@ -156,11 +151,6 @@ Suites (engine 1.8.38): full `pytest tests -q` on 3.10.5 (GIL)
 - **Free-threaded wheels**: the published abi3 wheels are GIL-ABI
   (`abi3` does not load on 3.14t — different `PyObject` layout); a
   free-threaded wheel matrix in `wheels.yml` is a separate change.
-- **Python object build remains O(n)**: the edit call's 52 ms on the
-  408 KB schema is now dominated by building the Python tree (36 ms);
-  the derivation (5.5 ms) and shape pass (2.1 ms) are incremental.
-- **Engine-side duplicate-label normalize**: `VmSession::normalize`
-  still transforms the VM raw key layout, so the binding keeps the
-  walker-layout re-encode in front of `NormalizeCache`; if the engine's
-  repetition detection compared key strings (or exposed a walker-layout
-  normalize), the re-encode cache could be dropped.
+- **Python object build remains O(n)**: the edit call's 15 ms on the
+  408 KB schema is dominated by building the Python tree (8 ms); the
+  derivation (3.4 ms) and shape pass (0.2 ms) are incremental.
