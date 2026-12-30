@@ -40,3 +40,30 @@ jobs:
         env:
           PARSANOL_CDYLIB: ${{ github.workspace }}/src/parsanol/lib/libparsanol${{ matrix.os == 'macos-15' && '.dylib' || '.so' }}
           PARSANOL_CORPUS_DIR: ${{ github.workspace }}/tmp/engine/corpus/conformance
+
+  # Free-threaded CPython (parsanol-py#183). The compiled binding is built
+  # against the free-threaded interpreter: PyO3 ignores the abi3 feature
+  # there, emits the Py_MOD_GIL_NOT_USED slot (the module declares
+  # `gil_used = false`) and vendor_engine.sh stages the version-specific
+  # `_native.cpython-314t-<platform>.so`. The whole suite runs on 3.14t,
+  # plus tests/test_free_threaded.py (GIL stays disabled on import,
+  # 4-thread scaling of parse calls and mask sessions, concurrent VM
+  # sessions). PyO3 0.30 supports free-threaded CPython from 3.14 on (3.13t
+  # is refused at build time).
+  test-free-threaded:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14t'
+      - name: Vendor the pinned engine
+        run: bash scripts/vendor_engine.sh
+      - name: Install
+        run: python3 -m pip install -e . pytest
+      - name: Test
+        run: python3 -m pytest tests -q
+        env:
+          PARSANOL_CDYLIB: ${{ github.workspace }}/src/parsanol/lib/libparsanol.so
+          PARSANOL_CORPUS_DIR: ${{ github.workspace }}/tmp/engine/corpus/conformance

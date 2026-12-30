@@ -12,24 +12,49 @@
 //!   (`parsanol_mask_open` / `parsanol_mask_step_into` /
 //!   `parsanol_mask_free`), stepped straight into the Python `bytes`
 //!   buffer: no ctypes, no per-call argtypes, no intermediate buffer.
+//! * [`VmSession`] — the engine's edit-aware bytecode-VM parse session
+//!   (`parsanol::VmSession`, rs#1155): edits re-parse only the changed
+//!   region and return the shaped tree a fresh parse produces, with the
+//!   shape pass (walker-layout re-encode + `NormalizeCache`, rs#1169)
+//!   also incremental over the changed containers.
 //!
 //! All engine calls go through the `parsanol` rlib linked into this
 //! extension. The ctypes cdylib path in `parsanol._ffi` remains the
 //! fallback (pure sdist, unsupported platform, an engine version other
 //! than the linked one, or an explicit `NativeContext` pinned to another
 //! library).
+//!
+//! # Free-threaded CPython (py#183)
+//!
+//! The module declares `gil_used = false` (PyO3's default since 0.28,
+//! stated explicitly) and is built for the free-threaded ABI when the
+//! interpreter is a free-threaded one (PyO3 ignores the `abi3` feature
+//! there): CPython 3.14t imports it without re-enabling the GIL. The
+//! extension's own `unsafe` code was audited for that mode: the shared
+//! caches are locked, every blocking lock acquisition detaches from the
+//! interpreter (`MutexExt::lock_py_attached`), and the engine calls that
+//! do the real work run detached (`Python::detach`) — so separate parse
+//! and mask sessions run in parallel; concurrent calls on ONE session
+//! serialize on its lock (the engine's mask oracle and VM session are
+//! stateful; per-thread sessions are the scaling unit).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
+use parking_lot::Mutex;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyString};
+use pyo3::sync::MutexExt;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyString};
+
+use parsanol::portable::{compile_bytecode, Edit, Grammar, Program};
+use parsanol::{AstArena, AstNode, NormalizeCache, VmSession as EngineVmSession};
 
 // ---------------------------------------------------------------------------
 // The engine C ABI, linked from the `parsanol` rlib.
@@ -264,7 +289,7 @@ fn prepared_grammar<'py>(
     let hash = grammar_json.hash()? as isize;
     let cache = grammar_cache();
     {
-        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        let guard = cache.lock_py_attached(py);
         if let Some(bucket) = guard.buckets.get(&hash) {
             for entry in bucket {
                 if entry.key.as_ptr() == grammar_json.as_ptr()
@@ -298,7 +323,7 @@ fn prepared_grammar<'py>(
         }
     });
 
-    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    let mut guard = cache.lock_py_attached(py);
     if let Some(bucket) = guard.buckets.get(&hash) {
         for entry in bucket {
             if entry.key.as_ptr() == grammar_json.as_ptr()
@@ -1282,9 +1307,7 @@ fn build_plan(py: Python<'_>, header: &[u8]) -> PyResult<WirePlan> {
     };
     let mut pos = 0usize;
     let map = |message: &'static str| wire_error(py, message);
-    let mut cache = string_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut cache = string_cache().lock_py_attached(py);
     for table in 0..2 {
         let count = read_uvarint(header, &mut pos).map_err(map)?;
         if count > (header.len() - pos) as u64 {
@@ -1351,9 +1374,7 @@ fn build_plan(py: Python<'_>, header: &[u8]) -> PyResult<WirePlan> {
 /// decoded tables; a miss builds, caches (bounded) and returns it.
 fn lookup_plan(py: Python<'_>, header: &[u8]) -> PyResult<Arc<WirePlan>> {
     {
-        let guard = plan_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let guard = plan_cache().lock_py_attached(py);
         if let Some(plan) = guard
             .plans
             .iter()
@@ -1363,9 +1384,7 @@ fn lookup_plan(py: Python<'_>, header: &[u8]) -> PyResult<Arc<WirePlan>> {
         }
     }
     let plan = Arc::new(build_plan(py, header)?);
-    let mut guard = plan_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut guard = plan_cache().lock_py_attached(py);
     if guard.plans.len() >= PLAN_CACHE_ENTRIES {
         guard.plans.remove(0);
     }
@@ -1710,7 +1729,7 @@ impl PackedArtifact {
         input_text: &Bound<'py, PyString>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let state = {
-            let guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let guard = self.state.lock_py_attached(py);
             match guard.as_ref() {
                 Some(state) => state.clone(),
                 None => return Err(raise_parsanol(py, "packed artifact closed".into())),
@@ -1724,10 +1743,7 @@ impl PackedArtifact {
             .to_string();
         let prepared = {
             let existing = {
-                let entries = state
-                    .entries
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+                let entries = state.entries.lock_py_attached(py);
                 entries.get(&entry_name).cloned()
             };
             match existing {
@@ -1751,10 +1767,7 @@ impl PackedArtifact {
                         return Err(raise_parsanol(py, message));
                     }
                     let handle = Arc::new(EntryHandle(raw));
-                    let mut entries = state
-                        .entries
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
+                    let mut entries = state.entries.lock_py_attached(py);
                     entries.entry(entry_name).or_insert(handle).clone()
                 }
             }
@@ -1788,7 +1801,7 @@ impl PackedArtifact {
     /// Release the loaded artifact and its prepared entry handles.
     fn close(&self, py: Python<'_>) {
         let taken = {
-            let mut guard = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut guard = self.state.lock_py_attached(py);
             guard.take()
         };
         if let Some(state) = taken {
@@ -1893,7 +1906,7 @@ impl MaskSession {
                 }));
             };
 
-        let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = self.inner.lock_py_attached(py);
         if guard.raw == 0 {
             return Err(raise_parsanol(py, "null mask handle or out pointer".into()));
         }
@@ -2031,7 +2044,7 @@ impl MaskSession {
     /// Release the engine session. Idempotent.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let raw = {
-            let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let mut guard = self.inner.lock_py_attached(py);
             std::mem::replace(&mut guard.raw, 0)
         };
         if raw != 0 {
@@ -2043,10 +2056,7 @@ impl MaskSession {
 
 impl Drop for MaskSession {
     fn drop(&mut self) {
-        let raw = {
-            let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            std::mem::replace(&mut guard.raw, 0)
-        };
+        let raw = std::mem::replace(&mut self.inner.get_mut().raw, 0);
         if raw != 0 {
             unsafe { parsanol_mask_free(raw as *mut c_void) };
         }
@@ -2156,12 +2166,844 @@ fn mask_free<'py>(py: Python<'py>, session: &Bound<'py, MaskSession>) -> PyResul
     session.borrow().close(py)
 }
 
-#[pymodule]
+// ---------------------------------------------------------------------------
+// Edit-aware bytecode-VM parse session (py#183, engine rs#1155)
+// ---------------------------------------------------------------------------
+
+/// Compile a grammar wire to a bytecode program. `source` is a bare
+/// portable grammar JSON (what `parse_shaped` accepts) or an artifact
+/// envelope whose `entry` (or default entry) grammar is compiled.
+/// Decoding and compilation run detached from the interpreter; the
+/// bytecode compiler recurses over the atom tree, so it runs on a thread
+/// with a parser-stack budget (256 MiB, the Ruby binding's compile
+/// thread, rs#905).
+fn compile_vm_program(
+    py: Python<'_>,
+    source: &CString,
+    entry: Option<String>,
+) -> Result<Program, String> {
+    let address = source.as_ptr() as usize;
+    let grammar = py.detach(move || {
+        // SAFETY: `source` is held by this frame for the whole detached
+        // call and is a valid NUL-terminated UTF-8 C string.
+        let text = unsafe { CStr::from_ptr(address as *const c_char) }
+            .to_str()
+            .map_err(|_| "grammar text is not valid UTF-8".to_string())?;
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match Grammar::from_json(text) {
+                Ok(grammar) => Ok(grammar),
+                Err(grammar_error) => match parsanol::PargArtifact::from_json(text) {
+                    Ok(artifact) => {
+                        let name = match entry {
+                            Some(name) => {
+                                if !artifact.entry_names().contains(&name.as_str()) {
+                                    return Err(format!("unknown entry {name:?}"));
+                                }
+                                name
+                            }
+                            None => artifact
+                                .default_entry()
+                                .or_else(|| artifact.entry_names().first().copied())
+                                .ok_or_else(|| "artifact envelope has no entries".to_string())?
+                                .to_string(),
+                        };
+                        artifact.grammar(&name).map_err(|error| error.to_string())
+                    }
+                    Err(_) => Err(format!("grammar json error: {grammar_error}")),
+                },
+            }
+        }));
+        match decoded {
+            Ok(result) => result,
+            // A malformed grammar that trips an engine assertion surfaces
+            // as ParsanolError (not a panic across the FFI boundary).
+            Err(_) => Err("grammar could not be decoded".to_string()),
+        }
+    })?;
+    std::thread::Builder::new()
+        .name("parsanol-vm-compile".into())
+        .stack_size(256 * 1024 * 1024)
+        .spawn(move || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compile_bytecode(grammar)
+            })) {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_) => Err("grammar does not compile to a bytecode-VM program".to_string()),
+            }
+        })
+        .map_err(|error| format!("vm compile worker unavailable: {error}"))?
+        .join()
+        .map_err(|_| "vm compile worker panicked".to_string())?
+}
+
+/// An owned Python reference released on drop; `release` hands it to the
+/// caller (a container that stole it, or the return value).
+struct PyOwned(PyPtr);
+
+impl Drop for PyOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffi::Py_DecRef(self.0) };
+        }
+    }
+}
+
+impl PyOwned {
+    fn new(py: Python<'_>, pointer: PyPtr) -> PyResult<Self> {
+        if pointer.is_null() {
+            Err(PyErr::fetch(py))
+        } else {
+            Ok(PyOwned(pointer))
+        }
+    }
+
+    fn release(mut self) -> PyPtr {
+        let pointer = self.0;
+        self.0 = ptr::null_mut();
+        pointer
+    }
+}
+
+/// Python objects one shaped-tree conversion reuses: the five slice-member
+/// keys and one Python string per shaped hash-member key (by the shaped
+/// arena's interned key pool index). Every created object is recorded in
+/// `owned` and released when the conversion ends.
+struct ShapeKeys {
+    value: PyPtr,
+    line: PyPtr,
+    column: PyPtr,
+    offset: PyPtr,
+    length: PyPtr,
+    hash_keys: HashMap<u32, PyPtr>,
+    owned: Vec<PyPtr>,
+}
+
+impl ShapeKeys {
+    fn new(py: Python<'_>) -> PyResult<Self> {
+        let mut keys = ShapeKeys {
+            value: ptr::null_mut(),
+            line: ptr::null_mut(),
+            column: ptr::null_mut(),
+            offset: ptr::null_mut(),
+            length: ptr::null_mut(),
+            hash_keys: HashMap::new(),
+            owned: Vec::new(),
+        };
+        keys.value = keys.own(py, b"value")?;
+        keys.line = keys.own(py, b"line")?;
+        keys.column = keys.own(py, b"column")?;
+        keys.offset = keys.own(py, b"offset")?;
+        keys.length = keys.own(py, b"length")?;
+        Ok(keys)
+    }
+
+    fn own(&mut self, py: Python<'_>, bytes: &[u8]) -> PyResult<PyPtr> {
+        let pointer = unicode_new(py, bytes)?;
+        self.owned.push(pointer);
+        Ok(pointer)
+    }
+
+    fn hash_key(&mut self, py: Python<'_>, arena: &AstArena, pool_index: u32) -> PyResult<PyPtr> {
+        if let Some(pointer) = self.hash_keys.get(&pool_index) {
+            return Ok(*pointer);
+        }
+        let pointer = self.own(py, arena.get_string(pool_index as usize).as_bytes())?;
+        self.hash_keys.insert(pool_index, pointer);
+        Ok(pointer)
+    }
+
+    fn release(&mut self) {
+        for pointer in self.owned.drain(..) {
+            unsafe { ffi::Py_DecRef(pointer) };
+        }
+    }
+}
+
+/// Byte positions of every `\n` in `input`, sorted: the slice line/column
+/// lookup uses them instead of rescanning the prefix per slice (the
+/// engine's `parg::suite::ast_to_value` scans `input[..offset]` per leaf,
+/// which is quadratic over a large document's slice count).
+fn newline_positions(input: &str) -> Vec<usize> {
+    input
+        .bytes()
+        .enumerate()
+        .filter_map(|(index, byte)| (byte == b'\n').then_some(index))
+        .collect()
+}
+
+/// Depth bound for the recursive shaped-tree build (the same 1,000 the
+/// shaped-wire reader uses).
+const MAX_SHAPE_DEPTH: usize = 1000;
+
+/// One slice leaf as the Python dict the shaped wire carries: `value` (the
+/// source text), `line` / `column` (1-based; line counts newlines, column
+/// counts characters since the last newline), `offset` (bytes) and
+/// `length` (characters) — the engine's Slice contract.
+fn shaped_slice_to_py(
+    py: Python<'_>,
+    offset: usize,
+    length: usize,
+    input: &str,
+    newlines: &[usize],
+    keys: &ShapeKeys,
+) -> PyResult<PyPtr> {
+    let value = input.get(offset..offset + length).unwrap_or_default();
+    let clamped = offset.min(input.len());
+    let line_index = newlines.partition_point(|&position| position < clamped);
+    let line = line_index + 1;
+    let line_start = if line_index > 0 {
+        newlines[line_index - 1] + 1
+    } else {
+        0
+    };
+    let column = input[line_start..clamped].chars().count() + 1;
+    let value_owned = PyOwned::new(py, unicode_new(py, value.as_bytes())?)?;
+    let line_owned = PyOwned::new(
+        py,
+        unsafe { ffi::PyLong_FromLongLong(line as i64) },
+    )?;
+    let column_owned = PyOwned::new(
+        py,
+        unsafe { ffi::PyLong_FromLongLong(column as i64) },
+    )?;
+    let offset_owned = PyOwned::new(
+        py,
+        unsafe { ffi::PyLong_FromLongLong(offset as i64) },
+    )?;
+    let length_owned = PyOwned::new(
+        py,
+        unsafe { ffi::PyLong_FromLongLong(value.chars().count() as i64) },
+    )?;
+    let dict = PyOwned::new(py, unsafe { ffi::PyDict_New() })?;
+    for (key, pointer) in [
+        (keys.value, value_owned.0),
+        (keys.line, line_owned.0),
+        (keys.column, column_owned.0),
+        (keys.offset, offset_owned.0),
+        (keys.length, length_owned.0),
+    ] {
+        if unsafe { ffi::PyDict_SetItem(dict.0, key, pointer) } != 0 {
+            return Err(PyErr::fetch(py));
+        }
+    }
+    Ok(dict.release())
+}
+
+/// Build the Python objects of a shaped AST node directly — the same
+/// values the engine's shaped wire carries (`parg::suite::ast_to_value`,
+/// crate-private in the pinned engine, mirrored here without the JSON
+/// round trip): dicts/lists/str/int/float/bool/None, slice leaves as the
+/// five-key dict above. Hash member order and last-wins duplicate keys
+/// match the wire's `serde_json::Map` (and therefore Python's dict).
+fn shaped_ast_to_py(
+    py: Python<'_>,
+    node: &AstNode,
+    arena: &AstArena,
+    input: &str,
+    newlines: &[usize],
+    keys: &mut ShapeKeys,
+    none: PyPtr,
+    depth: usize,
+) -> PyResult<PyPtr> {
+    if depth > MAX_SHAPE_DEPTH {
+        return Err(NativeError::new_err("shaped tree nesting too deep"));
+    }
+    match node {
+        AstNode::Nil => {
+            unsafe { ffi::Py_IncRef(none) };
+            Ok(none)
+        }
+        AstNode::Bool(value) => PyOwned::new(
+            py,
+            // `PyBool_FromLong` takes a C `long`: 32-bit on Windows (LLP64),
+            // 64-bit elsewhere — `c_long::from(bool)` is 0/1 on either.
+            unsafe { ffi::PyBool_FromLong(std::os::raw::c_long::from(*value)) },
+        )
+        .map(PyOwned::release),
+        AstNode::Int(value) => PyOwned::new(
+            py,
+            unsafe { ffi::PyLong_FromLongLong(*value) },
+        )
+        .map(PyOwned::release),
+        AstNode::Float(value) => {
+            if value.is_finite() {
+                PyOwned::new(py, unsafe { ffi::PyFloat_FromDouble(*value) }).map(PyOwned::release)
+            } else {
+                // The wire maps a non-finite float to null.
+                unsafe { ffi::Py_IncRef(none) };
+                Ok(none)
+            }
+        }
+        AstNode::StringRef { pool_index } => {
+            unicode_new(py, arena.get_string(*pool_index as usize).as_bytes())
+        }
+        AstNode::InputRef { offset, length } => {
+            shaped_slice_to_py(py, *offset as usize, *length as usize, input, newlines, keys)
+        }
+        AstNode::Array { pool_index, length } => {
+            let items = arena.get_array(*pool_index as usize, *length as usize);
+            let mut pointers: Vec<PyOwned> = Vec::with_capacity(items.len());
+            for item in &items {
+                pointers.push(PyOwned(shaped_ast_to_py(
+                    py,
+                    item,
+                    arena,
+                    input,
+                    newlines,
+                    keys,
+                    none,
+                    depth + 1,
+                )?));
+            }
+            let list = PyOwned::new(py, unsafe { ffi::PyList_New(pointers.len() as ffi::Py_ssize_t) })?;
+            let list_pointer = list.0;
+            for (index, pointer) in pointers.into_iter().enumerate() {
+                // PyList_SetItem steals the reference.
+                unsafe {
+                    ffi::PyList_SetItem(
+                        list_pointer,
+                        index as ffi::Py_ssize_t,
+                        pointer.release(),
+                    )
+                };
+            }
+            Ok(list.release())
+        }
+        AstNode::Hash { pool_index, length } => {
+            let pairs = arena.get_hash_pairs_indexed(*pool_index as usize, *length as usize);
+            let dict = PyOwned::new(py, unsafe { ffi::PyDict_New() })?;
+            for (key_index, value) in &pairs {
+                let key_pointer = keys.hash_key(py, arena, *key_index)?;
+                let value_owned = PyOwned(shaped_ast_to_py(
+                    py,
+                    value,
+                    arena,
+                    input,
+                    newlines,
+                    keys,
+                    none,
+                    depth + 1,
+                )?);
+                if unsafe { ffi::PyDict_SetItem(dict.0, key_pointer, value_owned.0) } != 0 {
+                    return Err(PyErr::fetch(py));
+                }
+                // `value_owned` drops here; the dict holds its own reference.
+            }
+            Ok(dict.release())
+        }
+        // `AstNode` is #[non_exhaustive]; the pinned engine's eight variants
+        // are all covered above. A new variant must be mirrored here.
+        other => Err(NativeError::new_err(format!(
+            "unhandled AstNode variant in shaped_ast_to_py: {other:?}"
+        ))),
+    }
+}
+
+/// Identity of one raw VM-arena container node in the re-encode cache.
+/// Across an edit the engine's session keeps untouched containers at the
+/// same `(pool_index, length)` (memo entries carry them verbatim or
+/// re-key them in place); a raw container whose identity did not change
+/// reuses its re-encoded node in the scratch arena.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ReencodeKey {
+    pool_index: u32,
+    length: u32,
+    is_hash: bool,
+}
+
+/// Re-encode a raw VM derivation into a scratch arena with the walker
+/// parser's hash-key intern layout: `AstArena::store_hash` allocates a
+/// fresh string-pool entry for a key it has not seen (it does not
+/// register the key in the string hash map), whereas the bytecode VM
+/// caches one interned key index per program (`intern_key`). The
+/// Parslet transform's sequence repetition detection compares interned
+/// key indexes, so it needs the fresh parse's layout to produce the same
+/// shaped tree: `{"a": "b"}` over the JSON grammar (two captures named
+/// `string` in one sequence) shapes to the last-wins member hash on the
+/// fresh parse path and would otherwise become a repetition array.
+/// String references (the `:sequence` / `:repetition` / `:maybe` tags)
+/// are interned through `intern_string`, exactly as the walker's parse
+/// does.
+///
+/// `cache` maps each raw container's identity to its re-encoded node in
+/// `target`: an edit re-encodes only the containers whose raw identity
+/// changed (the changed region and its path to the root), answering every
+/// untouched subtree from the cache in one lookup.
+fn reencode_for_shape(
+    node: &AstNode,
+    source: &AstArena,
+    target: &mut AstArena,
+    cache: &mut HashMap<ReencodeKey, AstNode>,
+) -> AstNode {
+    match node {
+        AstNode::Array { pool_index, length } => {
+            let key = ReencodeKey {
+                pool_index: *pool_index,
+                length: *length,
+                is_hash: false,
+            };
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+            let items: Vec<AstNode> = source
+                .get_array(*pool_index as usize, *length as usize)
+                .iter()
+                .map(|item| reencode_for_shape(item, source, target, cache))
+                .collect();
+            let (pool_index, length) = target.store_array(&items);
+            let reencoded = AstNode::Array { pool_index, length };
+            cache.insert(key, reencoded.clone());
+            reencoded
+        }
+        AstNode::Hash { pool_index, length } => {
+            let key = ReencodeKey {
+                pool_index: *pool_index,
+                length: *length,
+                is_hash: true,
+            };
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+            let pairs = source.get_hash_items(*pool_index as usize, *length as usize);
+            let mut rebuilt: Vec<(String, AstNode)> = Vec::with_capacity(pairs.len());
+            for (name, value) in &pairs {
+                rebuilt.push((
+                    name.clone(),
+                    reencode_for_shape(value, source, target, cache),
+                ));
+            }
+            let refs: Vec<(&str, AstNode)> = rebuilt
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.clone()))
+                .collect();
+            let (pool_index, length) = target.store_hash(&refs);
+            let reencoded = AstNode::Hash { pool_index, length };
+            cache.insert(key, reencoded.clone());
+            reencoded
+        }
+        AstNode::StringRef { pool_index } => {
+            target.intern_string(source.get_string(*pool_index as usize))
+        }
+        // Nil/Bool/Int/Float/InputRef: no arena storage. The InputRef
+        // offsets `get_array` / `get_hash_items` returned are already
+        // resolved to the current input.
+        other => other.clone(),
+    }
+}
+
+/// What one detached session pass produced: the shaped root (in the
+/// session's scratch arena) plus the newline table for slice line/column,
+/// or an input rejection.
+enum VmParseOutcome {
+    Ready {
+        root: AstNode,
+        newlines: Vec<usize>,
+    },
+    Rejected(String),
+}
+
+struct VmSessionInner {
+    session: EngineVmSession,
+    /// Persistent scratch arena for the shaped-tree pass: the re-encoded
+    /// raw tree and the normalized output live here. It is append-only
+    /// across edits (so untouched re-encoded containers keep their arena
+    /// identity for the normalize cache) and reset on a cold parse, a
+    /// session compaction, or when it outgrows the live tree.
+    shape_arena: AstArena,
+    /// Raw VM-arena container identity -> its re-encoded node in
+    /// `shape_arena` (walker hash-key layout).
+    reencode_cache: HashMap<ReencodeKey, AstNode>,
+    /// The engine's incremental Parslet transform cache (rs#1169): keys
+    /// normalized subtrees by re-encoded container identity, so an edit
+    /// re-normalizes only the changed containers and their path to the
+    /// root.
+    normalize_cache: NormalizeCache,
+    /// Wall-clock microseconds of the most recent derivation (engine side
+    /// only: excludes the shaped-tree pass).
+    last_derive_us: u64,
+    /// Wall-clock microseconds of the shaped-tree pass (re-encode +
+    /// incremental normalize).
+    last_shape_us: u64,
+    /// Wall-clock microseconds of the Python object build.
+    last_build_us: u64,
+}
+
+impl VmSessionInner {
+    /// Drop the incremental shape state (cold re-encode + normalize on
+    /// the next pass).
+    fn reset_shape_state(&mut self) {
+        self.shape_arena.reset_with_options(true);
+        self.reencode_cache.clear();
+        self.normalize_cache.clear();
+    }
+
+    /// One derivation and the Parslet shaping pass, run detached from the
+    /// interpreter (the caller holds the session lock).
+    fn parse_detached(&mut self, text: &str, edit: Option<Edit>) -> VmParseOutcome {
+        let started = Instant::now();
+        let parsed = match edit {
+            None => self.session.parse(text),
+            Some(edit) => self.session.parse_with_edit(text, edit),
+        };
+        self.last_derive_us = started.elapsed().as_micros() as u64;
+        let result = match parsed {
+            Ok(result) => result,
+            Err(error) => {
+                // A rejected input leaves no tree; drop the incremental
+                // shape state so the next successful call starts clean.
+                self.reset_shape_state();
+                return VmParseOutcome::Rejected(format!("parse failed: {error}"));
+            }
+        };
+        // The same shaping pipeline a fresh parse applies
+        // (`parsanol_parg_parse_prepared`), over a re-encode of the VM
+        // derivation whose hash-key layout matches the walker's (see
+        // `reencode_for_shape`), then the engine's incremental Parslet
+        // transform (`NormalizeCache`, rs#1169): an edit re-encodes and
+        // re-normalizes only the containers whose raw identity changed —
+        // the changed region and its path to the root — while untouched
+        // subtrees come from the caches in one lookup.
+        let shape_started = Instant::now();
+        let stats = self.session.last_stats();
+        let incremental = edit.is_some() && !stats.cold && !stats.compacted;
+        if incremental {
+            let edit = edit.expect("incremental implies an edit");
+            let delta = edit.new_length as i64 - edit.old_length as i64;
+            if delta != 0 {
+                let old_end = (edit.offset + edit.old_length) as u32;
+                // The same span shift the engine applied to its own arena
+                // (`VmSession::parse_with_edit`): pooled InputRef leaves at
+                // or after the old edit end move by delta, so cached
+                // re-encoded and normalized subtrees stay in the new
+                // input's coordinates.
+                self.shape_arena.shift_input_refs(old_end, delta);
+            }
+            // Bound the append-only scratch arena: each edit appends the
+            // changed containers and their normalized nodes; when the
+            // pools outgrow the session's live arena by this factor, take
+            // a fresh re-encode + normalize for this call.
+            let scratch = self.shape_arena.pool_lens();
+            let live = self.session.arena().pool_lens();
+            let scratch_entries = scratch.0.saturating_add(scratch.1);
+            let live_entries = live.0.saturating_add(live.1);
+            if scratch_entries
+                > live_entries
+                    .saturating_mul(4)
+                    .saturating_add(1 << 16)
+            {
+                self.reset_shape_state();
+            }
+        } else {
+            self.reset_shape_state();
+        }
+        // `NormalizeCache` keeps its entries when the arena's stored input
+        // equals the input passed (here, the new text).
+        self.shape_arena.set_input(text.to_string());
+        let raw = reencode_for_shape(
+            &result.value,
+            self.session.arena(),
+            &mut self.shape_arena,
+            &mut self.reencode_cache,
+        );
+        let shaped = self
+            .normalize_cache
+            .normalize(&raw, &mut self.shape_arena, text);
+        self.last_shape_us = shape_started.elapsed().as_micros() as u64;
+        VmParseOutcome::Ready {
+            root: shaped,
+            newlines: newline_positions(text),
+        }
+    }
+}
+
+/// Edit-aware bytecode-VM parse session over a compiled program the
+/// engine's [`VmSession`](parsanol::VmSession) carries: the rule-call memo
+/// and arena persist across [`parse_with_edit`](Self::parse_with_edit)
+/// calls, so an edit re-parses only the changed region and returns the
+/// tree a fresh parse produces (wire-identical Python objects). The
+/// shaped-tree pass is incremental as well: the binding re-encodes the
+/// raw derivation (walker hash-key layout) and runs the engine's
+/// `NormalizeCache` (rs#1169) over a persistent scratch arena, so only
+/// the containers whose raw identity changed are re-encoded and
+/// re-normalized.
+///
+/// One session is stateful and serializes concurrent calls on its lock
+/// (the derivation runs released from the interpreter); separate sessions
+/// — one per thread — run in parallel under free-threaded CPython.
+/// Programs outside the engine's reusable class (lookbehind, word
+/// boundaries, LR-table runs, host callbacks) still open a session: the
+/// engine cold-parses each edit for those (`stats()["cold"]` is true).
+#[pyclass(module = "parsanol._native")]
+struct VmSession {
+    inner: Mutex<Option<VmSessionInner>>,
+}
+
+impl VmSession {
+    fn run_parse<'py>(
+        &self,
+        py: Python<'py>,
+        input_text: &Bound<'py, PyString>,
+        edit: Option<Edit>,
+    ) -> PyResult<Py<PyAny>> {
+        let input_bytes = utf8_bytes(py, input_text)?;
+        let (pointer, length) = bytes_view(py, &input_bytes)?;
+        // SAFETY: `input_bytes` is an owned immutable UTF-8 bytes object
+        // held by this frame; the view is valid for its lifetime.
+        let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| raise_parsanol(py, "input is not valid UTF-8".into()))?;
+        let mut guard = self.inner.lock_py_attached(py);
+        let Some(inner) = guard.as_mut() else {
+            return Err(raise_parsanol(py, "VmSession is closed".into()));
+        };
+        // The derivation and the shaping pass run released from the
+        // interpreter. The session lock stays held across the detached
+        // call (a competing call detaches while blocking on it), so no
+        // other call can reset the scratch arena before the Python object
+        // build below.
+        let outcome = py.detach(|| inner.parse_detached(text, edit));
+        match outcome {
+            VmParseOutcome::Ready { root, newlines } => {
+                let mut keys = ShapeKeys::new(py)?;
+                let none_object: Py<PyAny> = py.None();
+                let build_started = Instant::now();
+                let built = shaped_ast_to_py(
+                    py,
+                    &root,
+                    &inner.shape_arena,
+                    text,
+                    &newlines,
+                    &mut keys,
+                    none_object.as_ptr(),
+                    0,
+                );
+                inner.last_build_us = build_started.elapsed().as_micros() as u64;
+                keys.release();
+                let pointer = built?;
+                // SAFETY: a non-null pointer returned by the ffi
+                // constructors is an owned Python reference.
+                let value = unsafe { Bound::from_owned_ptr(py, pointer) };
+                Ok(value.unbind())
+            }
+            VmParseOutcome::Rejected(message) => Err(raise_parsanol(py, message)),
+        }
+    }
+}
+
+#[pymethods]
+impl VmSession {
+    /// Open a session over `grammar_json`: a portable grammar wire (the
+    /// string `parse_shaped` takes) or a checksum-verified artifact
+    /// envelope; `entry` selects an envelope entry (None = the default
+    /// entry). Raises `ParsanolError` when the grammar does not parse or
+    /// does not compile to a bytecode-VM program.
+    #[new]
+    #[pyo3(signature = (grammar_json, entry=None))]
+    fn new(
+        py: Python<'_>,
+        grammar_json: &Bound<'_, PyString>,
+        entry: Option<&Bound<'_, PyString>>,
+    ) -> PyResult<Self> {
+        let source = cstring_from_str(py, grammar_json)?;
+        let entry = match entry {
+            Some(text) => Some(
+                cstring_from_str(py, text)?
+                    .into_string()
+                    .map_err(|_| raise_parsanol(py, "entry is not valid UTF-8".into()))?,
+            ),
+            None => None,
+        };
+        let program = compile_vm_program(py, &source, entry)
+            .map_err(|message| raise_parsanol(py, message))?;
+        Ok(VmSession {
+            inner: Mutex::new(Some(VmSessionInner {
+                session: EngineVmSession::new(program),
+                shape_arena: AstArena::new(),
+                reencode_cache: HashMap::new(),
+                normalize_cache: NormalizeCache::new(),
+                last_derive_us: 0,
+                last_shape_us: 0,
+                last_build_us: 0,
+            })),
+        })
+    }
+
+    /// Parse `input_text` from scratch (the session's first call), keeping
+    /// the memo and arena for later edits. Returns the shaped tree as
+    /// Python objects (equal to a fresh `parse_shaped` of the same input);
+    /// raises `ParsanolError` on a rejected input (the session drops its
+    /// tree and the next call cold-parses).
+    fn parse<'py>(
+        &self,
+        py: Python<'py>,
+        input_text: &Bound<'py, PyString>,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_parse(py, input_text, None)
+    }
+
+    /// Re-parse after one edit: `input_text` is the document after
+    /// replacing the byte span `[offset, offset + old_length)` with
+    /// `new_length` bytes. The engine reuses every memo entry the edit did
+    /// not touch and returns the tree a fresh parse of `input_text`
+    /// produces; an edit that does not fit the session's state (or a
+    /// program outside the reusable class) falls back to a cold parse
+    /// (`stats()["cold"]`). Raises `ParsanolError` on a rejected input.
+    fn parse_with_edit<'py>(
+        &self,
+        py: Python<'py>,
+        input_text: &Bound<'py, PyString>,
+        offset: usize,
+        old_length: usize,
+        new_length: usize,
+    ) -> PyResult<Py<PyAny>> {
+        self.run_parse(py, input_text, Some(Edit::replace(offset, old_length, new_length)))
+    }
+
+    /// Alias of [`parse_with_edit`](Self::parse_with_edit).
+    #[pyo3(signature = (input_text, offset, old_length, new_length))]
+    fn edit<'py>(
+        &self,
+        py: Python<'py>,
+        input_text: &Bound<'py, PyString>,
+        offset: usize,
+        old_length: usize,
+        new_length: usize,
+    ) -> PyResult<Py<PyAny>> {
+        self.parse_with_edit(py, input_text, offset, old_length, new_length)
+    }
+
+    /// The engine's session counters for the most recent parse: `hits`,
+    /// `misses`, `stores`, `entries`, `kept_prefix`, `shifted_suffix`,
+    /// `dropped`, `cold`, `compacted`, `memo_len`, `input_len`, `has_tree`,
+    /// `compactions`, plus `last_derive_us` (wall-clock microseconds of
+    /// the last engine derivation), `last_shape_us` (wall-clock
+    /// microseconds of the shaped-tree pass: incremental re-encode +
+    /// incremental Parslet transform), `last_build_us` (wall-clock
+    /// microseconds of the Python object build), and the latest shape-pass
+    /// cache counters `normalize_hits` / `normalize_misses` (re-encoded
+    /// containers answered from the engine's `NormalizeCache` vs
+    /// re-normalized).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (
+            stats,
+            memo_len,
+            input_len,
+            has_tree,
+            compactions,
+            last_derive_us,
+            last_shape_us,
+            last_build_us,
+            normalize_hits,
+            normalize_misses,
+        ) = {
+            let guard = self.inner.lock_py_attached(py);
+            let Some(inner) = guard.as_ref() else {
+                return Err(raise_parsanol(py, "VmSession is closed".into()));
+            };
+            let normalize = inner.normalize_cache.stats();
+            (
+                inner.session.last_stats(),
+                inner.session.memo_len(),
+                inner.session.input_len(),
+                inner.session.has_tree(),
+                inner.session.compactions(),
+                inner.last_derive_us,
+                inner.last_shape_us,
+                inner.last_build_us,
+                normalize.hits,
+                normalize.misses,
+            )
+        };
+        let dict = PyDict::new(py);
+        dict.set_item("hits", stats.hits)?;
+        dict.set_item("misses", stats.misses)?;
+        dict.set_item("stores", stats.stores)?;
+        dict.set_item("entries", stats.entries)?;
+        dict.set_item("kept_prefix", stats.kept_prefix)?;
+        dict.set_item("shifted_suffix", stats.shifted_suffix)?;
+        dict.set_item("dropped", stats.dropped)?;
+        dict.set_item("cold", stats.cold)?;
+        dict.set_item("compacted", stats.compacted)?;
+        dict.set_item("memo_len", memo_len)?;
+        dict.set_item("input_len", input_len)?;
+        dict.set_item("has_tree", has_tree)?;
+        dict.set_item("compactions", compactions)?;
+        dict.set_item("last_derive_us", last_derive_us)?;
+        dict.set_item("last_shape_us", last_shape_us)?;
+        dict.set_item("last_build_us", last_build_us)?;
+        dict.set_item("normalize_hits", normalize_hits)?;
+        dict.set_item("normalize_misses", normalize_misses)?;
+        Ok(dict)
+    }
+
+    /// The length of the input the session's tree currently reflects.
+    fn input_len(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.inner.lock_py_attached(py);
+        guard
+            .as_ref()
+            .map(|inner| inner.session.input_len())
+            .ok_or_else(|| raise_parsanol(py, "VmSession is closed".into()))
+    }
+
+    /// Whether the session holds a tree (false after a failed parse).
+    fn has_tree(&self, py: Python<'_>) -> PyResult<bool> {
+        let guard = self.inner.lock_py_attached(py);
+        guard
+            .as_ref()
+            .map(|inner| inner.session.has_tree())
+            .ok_or_else(|| raise_parsanol(py, "VmSession is closed".into()))
+    }
+
+    /// Number of memo entries the session currently carries.
+    fn memo_len(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.inner.lock_py_attached(py);
+        guard
+            .as_ref()
+            .map(|inner| inner.session.memo_len())
+            .ok_or_else(|| raise_parsanol(py, "VmSession is closed".into()))
+    }
+
+    /// Number of arena compactions performed so far.
+    fn compactions(&self, py: Python<'_>) -> PyResult<usize> {
+        let guard = self.inner.lock_py_attached(py);
+        guard
+            .as_ref()
+            .map(|inner| inner.session.compactions())
+            .ok_or_else(|| raise_parsanol(py, "VmSession is closed".into()))
+    }
+
+    /// Release the engine session (its arena and memo). Idempotent; further
+    /// calls raise `ParsanolError`.
+    fn close(&self, py: Python<'_>) {
+        let pending = {
+            let mut guard = self.inner.lock_py_attached(py);
+            guard.take()
+        };
+        if let Some(inner) = pending {
+            py.detach(move || drop(inner));
+        }
+    }
+
+    /// Whether the session was closed.
+    #[getter]
+    fn closed(&self, py: Python<'_>) -> bool {
+        self.inner.lock_py_attached(py).is_none()
+    }
+}
+
+impl Drop for VmSession {
+    fn drop(&mut self) {
+        self.inner.get_mut().take();
+    }
+}
+
+#[pymodule(gil_used = false)]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     module.add("NativeError", py.get_type::<NativeError>())?;
     module.add_class::<MaskSession>()?;
     module.add_class::<PackedArtifact>()?;
+    module.add_class::<VmSession>()?;
     module.add_function(wrap_pyfunction!(parse_shaped, module)?)?;
     module.add_function(wrap_pyfunction!(parse_shaped_json, module)?)?;
     module.add_function(wrap_pyfunction!(mask_open, module)?)?;
