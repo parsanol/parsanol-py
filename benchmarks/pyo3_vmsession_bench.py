@@ -8,11 +8,11 @@ and every tree is checked against a fresh parse of the edited text.
 
 The numbers are the Python call wall time and the session's own phase
 counters (`stats()`): `last_derive_us` (engine derivation),
-`last_shape_us` (incremental re-encode for the walker's key layout + the
-engine's incremental Parslet transform through `NormalizeCache`, rs#1169)
-and `last_build_us` (Python object build). The shape pass re-encodes and
-re-normalizes only the containers whose raw identity changed; untouched
-subtrees come from the caches (`normalize_hits` / `normalize_misses`).
+`last_shape_us` (the engine's incremental `VmSession::normalize` through
+`NormalizeCache`, rs#1169) and `last_build_us` (Python object build). The
+shape pass re-normalizes only the containers whose raw identity changed;
+untouched subtrees come from the engine cache (`normalize_hits` /
+`normalize_misses`, from `VmSession::normalize_stats()`).
 
 Usage:
   python benchmarks/pyo3_vmsession_bench.py <grammar.json> <document.exp> [--rounds 3]

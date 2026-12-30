@@ -186,23 +186,22 @@ binding) is an edit-aware bytecode-VM parse session: it keeps the rule-call
 memo and arena across calls, so an edit re-parses only the changed region
 and returns the shaped tree a fresh parse of the edited text produces
 (`stats()["cold"]` reports a fallback cold parse). The shaped-tree pass is
-incremental too: the binding re-encodes the raw derivation to the walker's
-hash-key layout and runs the engine's `NormalizeCache` (rs#1169) over a
-persistent scratch arena, so an edit re-encodes and re-normalizes only the
-containers whose raw identity changed. On the 408 KB ISO 10303-11
-`geometric_model_schema.exp` with the expressir grammar the edit's
-derivation is **5.5 ms against 246 ms for a fresh VM parse (~45×)** and its
-shaped-tree pass **2.1 ms against 358 ms**; the end-to-end call is
-**52 ms against 626 ms for a fresh VM session (12×) and 2.3 s for the
-public `parse_shaped` path**, the rest being the O(n) Python object build
-(~36 ms). Every tree in a 5-edit sequence equals a fresh parse.
-Measurements, host load and the decomposition:
+the engine's own incremental `VmSession::normalize` (`NormalizeCache`,
+rs#1169; canonical key interning and last-wins sibling merge, rs#1188), so
+an edit re-normalizes only the containers whose raw identity changed. On
+the 408 KB ISO 10303-11 `geometric_model_schema.exp` with the expressir
+grammar the edit's derivation is **3.4 ms against 159 ms for a fresh VM
+parse (~47×)** and its shaped-tree pass **0.2 ms against 89 ms**; the
+end-to-end call is **15 ms against 257 ms for a fresh VM session (16.8×)
+and 0.81 s for the public `parse_shaped` path**, the rest being the O(n)
+Python object build (~8 ms). Every tree in a 5-edit sequence equals a
+fresh parse. Measurements, host load and the decomposition:
 [benchmarks/receipts/2026-12-30-pyo3-followups.md](benchmarks/receipts/2026-12-30-pyo3-followups.md).
 
 On a **free-threaded CPython** (3.14t) the PyO3 module declares
 `gil_used = false` (`Py_MOD_GIL_NOT_USED`): importing it leaves the GIL
 disabled, and separate parse calls and mask sessions scale across four
-threads (**4.41× parse, 3.63× mask** in the receipt) where the GIL build
+threads (**3.07× parse, 3.68× mask** in the receipt) where the GIL build
 serializes the mask steps. A free-threaded
 build has its own ABI: `vendor_engine.sh` stages the version-specific
 `_native.cpython-314t-<platform>.so` when it is built with a free-threaded
@@ -232,7 +231,7 @@ incomplete.
 | `parse_recovering` | **works** — the recovery envelope through the C ABI (engine >= 0.18.19) |
 | `schema_version` validation | **works** — absent/null legacy accepted; present must be MAJOR.MINOR.PATCH with major 1 (rs#1007), else `SchemaVersionError` |
 | State atoms / Unicode boundaries | **works** — the engine's portable state atoms and Unicode classes/word boundaries/lookbehind |
-| Incremental sessions | **works** — `parsanol.VmSession` (the compiled binding's engine rs#1155 bytecode-VM session): an edit re-parses the changed region and matches a fresh parse; the shaped-tree pass is incremental too (engine rs#1169 `NormalizeCache` over the walker-layout re-encode) |
+| Incremental sessions | **works** — `parsanol.VmSession` (the compiled binding's engine rs#1155 bytecode-VM session): an edit re-parses the changed region and matches a fresh parse; the shaped-tree pass is the engine's incremental `VmSession::normalize` (rs#1169 `NormalizeCache`; rs#1188 canonical keys, last-wins sibling merge) |
 | Free-threaded CPython (3.14t) | **works when built against the free-threaded interpreter** — `Py_MOD_GIL_NOT_USED` declared; parse and mask sessions scale across threads (receipt above). Published abi3 wheels remain GIL-ABI (free-threaded wheels are a separate matrix) |
 | Wheels on PyPI | **published** — platform wheels with the vendored cdylib; a post-publish audit replays the corpus through the wheel installed from PyPI ([ticket 0001](docs/tickets/0001-packaging.md)) |
 
