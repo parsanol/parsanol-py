@@ -12,6 +12,13 @@ PyO3 0.30.1, abi3-py39) are built from that engine tree. CPython 3.10.5
 (venv `~/src/parsanol/scratch/venv-1836`). The 1.8.36 baseline is the
 published wheel installed in that venv (`parsanol 1.8.36.0`).
 
+Ride: this branch ships in the 1.8.38 engine train — the pinned engine
+commit is `36de076a6ad00d9ea302d900401cabfa741d99b1` (crates 1.8.38,
+tag `parsanol-v1.8.38`), which carries the PSW1 wire (engine PR
+parsanol/parsanol-rs#1183, merged as `c51599f`) together with every
+prior engine change; the tree was re-verified locally against that
+commit (25/25 `tests/test_pyo3_binding.py`).
+
 Host: shared macOS 23.1.0, Apple M1 Max (10 cores), 75 users; every
 table carries the `uptime` line its run printed. The comparator is
 calling-thread CPU (`thread_time_ns`) per call, interleaved legs — the
