@@ -403,13 +403,19 @@ impl KeyCache {
 
     #[inline]
     fn hash(bytes: &[u8]) -> u64 {
-        // FNV-1a: cheap, and good enough for a 64-slot direct-mapped cache.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        // Keys are short schema names (`value`, `line`, `offset`, ...):
+        // the length, the first two bytes and the last byte separate them
+        // in a few loads, where the serial byte loop dominated a lookup.
+        // The multiply-shift spreads those bits into the 6-bit slot index.
+        let len = bytes.len();
+        if len == 0 {
+            return 0;
         }
-        hash
+        let first = u64::from(bytes[0]);
+        let second = if len > 1 { u64::from(bytes[1]) } else { 0 };
+        let last = u64::from(bytes[len - 1]);
+        let raw = (len as u64) | (first << 8) | (second << 16) | (last << 24);
+        raw.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58
     }
 
     /// The Python string for `key`, created on first use. `bytes` must stay
@@ -493,6 +499,19 @@ enum StringToken {
 /// bounded on malformed wire).
 const MAX_WIRE_DEPTH: usize = 1000;
 
+/// Bytes that end or invalidate a JSON string's plain scan.
+const fn special_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = index < 0x20 || index == b'"' as usize || index == b'\\' as usize;
+        index += 1;
+    }
+    table
+}
+
+static STRING_SPECIAL: [bool; 256] = special_table();
+
 /// The engine's shaped-tree JSON wire decoded straight into Python
 /// objects: one recursive-descent pass over the wire bytes building
 /// dicts/lists/str/int/float/bool/None through the limited-API C
@@ -512,6 +531,16 @@ struct JsonReader<'a, 'py> {
 impl<'a, 'py> JsonReader<'a, 'py> {
     #[inline]
     fn skip_ws(&mut self) {
+        // The engine's shaped-tree wire is compact serde_json output: the
+        // common answer is "the next byte is not whitespace".
+        let pos = self.pos;
+        if pos < self.bytes.len() && self.bytes[pos] <= b' ' {
+            self.skip_ws_slow();
+        }
+    }
+
+    #[cold]
+    fn skip_ws_slow(&mut self) {
         let bytes = self.bytes;
         let mut pos = self.pos;
         while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\n' | b'\r' | b'\t') {
@@ -566,14 +595,14 @@ impl<'a, 'py> JsonReader<'a, 'py> {
         let mut i = start;
         while i < bytes.len() {
             let byte = bytes[i];
-            if byte == b'"' {
-                self.pos = i + 1;
-                return Ok(StringToken::Wire(bytes[start..i].as_ptr(), i - start));
-            }
-            if byte == b'\\' {
-                break;
-            }
-            if byte < 0x20 {
+            if STRING_SPECIAL[byte as usize] {
+                if byte == b'"' {
+                    self.pos = i + 1;
+                    return Ok(StringToken::Wire(bytes[start..i].as_ptr(), i - start));
+                }
+                if byte == b'\\' {
+                    break;
+                }
                 return Err(wire_error(self.py, "control character in string"));
             }
             i += 1;
@@ -680,103 +709,100 @@ impl<'a, 'py> JsonReader<'a, 'py> {
         let bytes = self.bytes;
         let start = self.pos;
         let mut i = start;
-        let mut is_float = false;
-        if i < bytes.len() && bytes[i] == b'-' {
+        let negative = bytes[i] == b'-';
+        if negative {
             i += 1;
         }
         let digits_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let mut magnitude: u64 = 0;
+        let mut overflow = false;
+        while i < bytes.len() {
+            let digit = bytes[i].wrapping_sub(b'0');
+            if digit > 9 {
+                break;
+            }
+            if !overflow {
+                match magnitude
+                    .checked_mul(10)
+                    .and_then(|value| value.checked_add(u64::from(digit)))
+                {
+                    Some(value) => magnitude = value,
+                    None => overflow = true,
+                }
+            }
             i += 1;
         }
-        if i == digits_start {
+        let digits_end = i;
+        if digits_end == digits_start {
             return Err(wire_error(self.py, "invalid number"));
         }
-        if i < bytes.len() && bytes[i] == b'.' {
-            is_float = true;
-            i += 1;
-            let fraction_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'.' | b'e' | b'E') {
+            let mut j = i;
+            if bytes[j] == b'.' {
+                j += 1;
+                let fraction_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == fraction_start {
+                    return Err(wire_error(self.py, "invalid number"));
+                }
             }
-            if i == fraction_start {
-                return Err(wire_error(self.py, "invalid number"));
+            if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
+                j += 1;
+                if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                    j += 1;
+                }
+                let exponent_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == exponent_start {
+                    return Err(wire_error(self.py, "invalid number"));
+                }
             }
-        }
-        if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-            is_float = true;
-            i += 1;
-            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-                i += 1;
-            }
-            let exponent_start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i == exponent_start {
-                return Err(wire_error(self.py, "invalid number"));
-            }
-        }
-        self.pos = i;
-        let slice = &bytes[start..i];
-        if is_float {
-            let text = unsafe { std::str::from_utf8_unchecked(slice) };
+            self.pos = j;
+            let text = unsafe { std::str::from_utf8_unchecked(&bytes[start..j]) };
             let value: f64 = text
                 .parse()
                 .map_err(|_| wire_error(self.py, "invalid number"))?;
             return owned_pointer(self.py, unsafe { ffi::PyFloat_FromDouble(value) });
         }
-        let negative = slice[0] == b'-';
-        // Fast path: a magnitude of up to 19 digits (every integer a
-        // serde_json Value carries is an i64 or a u64).
-        if slice.len() <= 20 {
-            let mut magnitude: u64 = 0;
-            let mut overflow = false;
-            for &byte in &slice[if negative { 1 } else { 0 }..] {
-                magnitude = match magnitude
-                    .checked_mul(10)
-                    .and_then(|value| value.checked_add(u64::from(byte - b'0')))
-                {
-                    Some(value) => value,
-                    None => {
-                        overflow = true;
-                        break;
-                    }
-                };
-            }
-            if !overflow {
-                if negative {
-                    if magnitude <= (i64::MAX as u64) + 1 {
-                        let signed = if magnitude == (i64::MAX as u64) + 1 {
-                            i64::MIN
-                        } else {
-                            -(magnitude as i64)
-                        };
-                        return owned_pointer(self.py, unsafe {
-                            ffi::PyLong_FromLongLong(signed)
-                        });
-                    }
-                } else if magnitude <= i64::MAX as u64 {
+        self.pos = i;
+        if !overflow {
+            if negative {
+                if magnitude <= (i64::MAX as u64) + 1 {
+                    let signed = if magnitude == (i64::MAX as u64) + 1 {
+                        i64::MIN
+                    } else {
+                        -(magnitude as i64)
+                    };
                     return owned_pointer(self.py, unsafe {
-                        ffi::PyLong_FromLongLong(magnitude as i64)
-                    });
-                } else {
-                    return owned_pointer(self.py, unsafe {
-                        ffi::PyLong_FromUnsignedLongLong(magnitude)
+                        ffi::PyLong_FromLongLong(signed)
                     });
                 }
+            } else if magnitude <= i64::MAX as u64 {
+                return owned_pointer(self.py, unsafe {
+                    ffi::PyLong_FromLongLong(magnitude as i64)
+                });
+            } else {
+                return owned_pointer(self.py, unsafe {
+                    ffi::PyLong_FromUnsignedLongLong(magnitude)
+                });
             }
         }
         // Out-of-range digits: the arbitrary-precision parser (the same
         // answer Python's json gives).
+        let slice = &bytes[start..digits_end];
         let text = unsafe { std::str::from_utf8_unchecked(slice) };
-        if negative {
-            if let Ok(value) = text.parse::<i64>() {
-                return owned_pointer(self.py, unsafe { ffi::PyLong_FromLongLong(value) });
+        if !negative {
+            if let Ok(value) = text.parse::<u64>() {
+                return owned_pointer(self.py, unsafe {
+                    ffi::PyLong_FromUnsignedLongLong(value)
+                });
             }
-        } else if let Ok(value) = text.parse::<u64>() {
-            return owned_pointer(self.py, unsafe {
-                ffi::PyLong_FromUnsignedLongLong(value)
-            });
+        } else if let Ok(value) = text.parse::<i64>() {
+            return owned_pointer(self.py, unsafe { ffi::PyLong_FromLongLong(value) });
         }
         let c_text = CString::new(slice).map_err(|_| wire_error(self.py, "invalid number"))?;
         let mut end: *mut c_char = ptr::null_mut();

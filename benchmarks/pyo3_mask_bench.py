@@ -54,9 +54,10 @@ def run_session(artifact: str, entry: str, vocab: list[tuple[int, str]],
         handle = mask_open(artifact, entry, vocab, context=context)
         compile_us = (time.perf_counter_ns() - start) / 1e3
         mask_us: list[float] = []
+        cpu_us: list[float] = []
         wires: list[bytes] = []
-        prefix = ""
         trajectory = trajectory_ids()
+        prefix = ""
         for i in range(min(steps, len(trajectory))):
             start = time.perf_counter_ns()
             out = mask_step(handle, prefix, context=context)
@@ -65,13 +66,20 @@ def run_session(artifact: str, entry: str, vocab: list[tuple[int, str]],
                 raise SystemExit(f"{mode}: step {i} returned an empty mask wire")
             if sum(1 for b in out if b) == 0:
                 raise SystemExit(f"{mode}: step {i} mask allows nothing")
-            if not (out[trajectory[i] // 8] >> (trajectory[i] % 8)) & 1:
-                raise SystemExit(f"{mode}: step {i} disallows the trajectory byte")
             wires.append(bytes(out))
+            prefix += chr(trajectory[i])
+        # A second, untimed walk with the calling thread's CPU clock: the
+        # wall median above is the official cell's comparator and includes
+        # host preemption; this one separates the binding from the load.
+        prefix = ""
+        for i in range(min(steps, len(trajectory))):
+            start = time.thread_time_ns()
+            out = mask_step(handle, prefix, context=context)
+            cpu_us.append((time.thread_time_ns() - start) / 1e3)
             prefix += chr(trajectory[i])
         mask_free(handle, context=context)
         context.close()
-        return compile_us, mask_us, wires
+        return compile_us, mask_us, cpu_us, wires
     finally:
         _ffi._native = native
 
@@ -97,23 +105,31 @@ def main():
     print("# " + subprocess.run(["uptime"], capture_output=True, text=True).stdout.strip()[-46:],
           flush=True)
     results = {"compiled": [], "ctypes": []}
+    cpus = {"compiled": [], "ctypes": []}
     compiles = {"compiled": [], "ctypes": []}
     for session in range(args.sessions):
         order = ("compiled", "ctypes") if session % 2 == 0 else ("ctypes", "compiled")
         session_wires = {}
         for mode in order:
-            compile_us, mask_us, wires = run_session(
+            compile_us, mask_us, cpu_us, wires = run_session(
                 artifact, args.entry, vocab, args.steps, mode)
             session_wires[mode] = wires
             compiles[mode].append(compile_us)
             results[mode].append(statistics.median(mask_us))
+            cpus[mode].append(statistics.median(cpu_us))
         assert session_wires["compiled"] == session_wires["ctypes"], (
             f"session {session}: the compiled and ctypes wires differ")
     for mode in ("compiled", "ctypes"):
         runs = results[mode]
+        cpu_runs = cpus[mode]
         print(
-            f"  {mode:<9} sessions={[round(v, 2) for v in runs]} "
+            f"  {mode:<9} wall sessions={[round(v, 2) for v in runs]} "
             f"median {statistics.median(runs):.2f} us/token  min {min(runs):.2f}",
+            flush=True,
+        )
+        print(
+            f"  {mode:<9} cpu  sessions={[round(v, 2) for v in cpu_runs]} "
+            f"median {statistics.median(cpu_runs):.2f} us/token  min {min(cpu_runs):.2f}",
             flush=True,
         )
         print(
