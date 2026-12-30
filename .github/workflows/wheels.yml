@@ -4,9 +4,12 @@ name: Wheels
 # workflow artifacts. PUBLISHING to PyPI is a separate, owner-gated step
 # (release.yml, trusted publishing).
 #
-# The package is pure Python with a VENDORED cdylib, so setuptools tags
-# the wheel `py3-none-any` — wrong per platform. Every wheel is retagged
-# with its real platform before the smoke suite or upload.
+# Each wheel carries the compiled PyO3 binding (`parsanol/_native.abi3.so`
+# / `_native.pyd`, abi3-py39, parsanol-py#177) built from the same pinned
+# engine tree as the VENDORED cdylib. Setuptools still tags the wheel
+# `py3-none-any` (the extension is staged, not an ext_modules target), so
+# every wheel is retagged `cp39-abi3-<platform>` with `Root-Is-Purelib:
+# false` (scripts/retag_wheel.py) before the smoke suite or upload.
 #
 # The matrix matches semalume/semalume-py's wheel set (14 wheels):
 #
@@ -50,6 +53,7 @@ on:
     paths:
       - 'pyproject.toml'
       - 'src/**'
+      - 'ext/**'
       - 'scripts/**'
       - '.github/workflows/wheels.yml'
 
@@ -118,6 +122,7 @@ jobs:
               bash scripts/vendor_engine.sh
               if [ "${{ matrix.musl }}" != "true" ]; then
                 bash scripts/assert_glibc_2_17.sh src/parsanol/lib/libparsanol.so
+                bash scripts/assert_glibc_2_17.sh src/parsanol/_native.abi3.so
               fi
               if [ "${{ matrix.abi_proof }}" = "true" ]; then
                 PARSANOL_CROSS_TRIPLE="${{ matrix.cross_target }}" \
@@ -125,8 +130,8 @@ jobs:
               fi
               python3 -m pip install -U pip wheel
               python3 -m pip wheel . --no-deps -w dist
-              python3 -m wheel tags --remove --python-tag py3 --abi-tag none \
-                --platform-tag "${{ matrix.platform_tag }}" dist/*.whl
+              python3 scripts/retag_wheel.py dist/*.whl cp39 abi3 \
+                "${{ matrix.platform_tag }}"
             '
       - name: Run the armv7 glibc 2.17 ABI proof in the CentOS 7 container
         if: matrix.abi_proof
@@ -196,11 +201,11 @@ jobs:
         run: |
           python3 -m pip install -U pip wheel
           python3 -m pip wheel . --no-deps -w dist
-      - name: Tag the wheel with its platform
+      - name: Tag the wheel as the abi3 platform wheel
         shell: bash
         run: |
-          python3 -m wheel tags --remove --python-tag py3 --abi-tag none \
-            --platform-tag "${{ matrix.platform_tag }}" dist/*.whl
+          python3 scripts/retag_wheel.py dist/*.whl cp39 abi3 \
+            "${{ matrix.platform_tag }}"
       - name: Smoke the wheel (the full suite)
         shell: bash
         run: |

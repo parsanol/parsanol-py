@@ -314,12 +314,15 @@ def test_typed_fn_cache_and_absent_exports() -> None:
     assert _ffi._typed_fn(lib, "parsanol_no_such_export", [], None) is None
 
 
-def test_mask_step_uses_the_caller_buffer_entry_when_exported() -> None:
+def test_mask_step_uses_the_caller_buffer_entry_when_exported(monkeypatch) -> None:
     """parsanol >= 1.8.23 (rs#1079): `mask_step` takes
     `parsanol_mask_step_into` — the same wire as the allocating entry, no
-    per-step allocation; a too-small cached buffer grows once and answers."""
+    per-step allocation; a too-small cached buffer grows once and answers.
+    Pins the ctypes binding's buffer logic (the fallback): the compiled
+    binding writes into its bytes result directly."""
     require_mask()
     from parsanol import _ffi
+    monkeypatch.setattr(_ffi, "_native", None)
 
     lib = _ffi.load()
     if not hasattr(lib, "parsanol_mask_step_into"):

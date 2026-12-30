@@ -183,4 +183,108 @@ case "$os" in
     ;;
 esac
 
-echo "vendored from parsanol-rs @${commit:0,12}: $(ls src/parsanol/lib)"
+# -- the compiled Python binding (parsanol-py#177) ----------------------
+# The PyO3 extension (abi3-py39) links the same fetched engine tree's
+# rlib. One extension per platform serves every CPython >= 3.9:
+#   Linux / macOS   src/parsanol/_native.abi3.so
+#   Windows         src/parsanol/_native.pyd
+# The pure-Python ctypes binding in _ffi.py stays the fallback for an
+# install without the extension (sdist) or an engine of another version.
+export PYO3_PYTHON="${PYO3_PYTHON:-$(command -v python3)}"
+native_manifest="ext/parsanol_native/Cargo.toml"
+native_build() {
+  cargo build --manifest-path "$native_manifest" --release "$@"
+}
+
+case "$os" in
+  Linux)
+    if [ -n "${PARSANOL_RUST_TARGET:-}" ]; then
+      target="$PARSANOL_RUST_TARGET"
+      env -u CARGO_BUILD_TARGET cargo build --manifest-path "$native_manifest" \
+        --release --target "$target"
+      native_out="ext/parsanol_native/target/$target/release/libparsanol_native.so"
+    else
+      case "$(uname -m)" in
+        x86_64 | aarch64)
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          case "$host" in
+            *musl*)
+              RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=-crt-static" \
+                native_build
+              ;;
+            *)
+              native_build
+              ;;
+          esac
+          native_out="ext/parsanol_native/target/release/libparsanol_native.so"
+          ;;
+        i686)
+          if [ "${PARSANOL_MUSL:-}" = "1" ]; then
+            native_build
+            native_out="ext/parsanol_native/target/release/libparsanol_native.so"
+          else
+            native_build --target i686-unknown-linux-gnu
+            native_out="ext/parsanol_native/target/i686-unknown-linux-gnu/release/libparsanol_native.so"
+          fi
+          ;;
+        armv7l | armv8l)
+          native_build
+          native_out="ext/parsanol_native/target/release/libparsanol_native.so"
+          ;;
+        ppc64le)
+          native_build --target powerpc64le-unknown-linux-gnu
+          native_out="ext/parsanol_native/target/powerpc64le-unknown-linux-gnu/release/libparsanol_native.so"
+          ;;
+        s390x)
+          native_build --target s390x-unknown-linux-gnu
+          native_out="ext/parsanol_native/target/s390x-unknown-linux-gnu/release/libparsanol_native.so"
+          ;;
+        riscv64)
+          if [ "${PARSANOL_MUSL:-}" = "1" ]; then
+            native_build --target riscv64gc-unknown-linux-musl
+            native_out="ext/parsanol_native/target/riscv64gc-unknown-linux-musl/release/libparsanol_native.so"
+          else
+            native_build --target riscv64gc-unknown-linux-gnu
+            native_out="ext/parsanol_native/target/riscv64gc-unknown-linux-gnu/release/libparsanol_native.so"
+          fi
+          ;;
+        *)
+          echo "unsupported linux arch $(uname -m) for the native extension" >&2
+          exit 1
+          ;;
+      esac
+    fi
+    [ -f "$native_out" ] || { echo "native extension build missing: $native_out" >&2; exit 1; }
+    cp "$native_out" src/parsanol/_native.abi3.so
+    ;;
+
+  Darwin)
+    rustup target add x86_64-apple-darwin aarch64-apple-darwin
+    native_build --target x86_64-apple-darwin
+    native_build --target aarch64-apple-darwin
+    lipo -create \
+      ext/parsanol_native/target/x86_64-apple-darwin/release/libparsanol_native.dylib \
+      ext/parsanol_native/target/aarch64-apple-darwin/release/libparsanol_native.dylib \
+      -output src/parsanol/_native.abi3.so
+    ;;
+
+  MINGW* | MSYS* | CYGWIN*)
+    target="${PARSANOL_RUST_TARGET:-}"
+    if [ -n "$target" ]; then
+      native_build --target "$target"
+      native_out="ext/parsanol_native/target/$target/release/parsanol_native.dll"
+    else
+      native_build
+      native_out="ext/parsanol_native/target/release/parsanol_native.dll"
+    fi
+    [ -f "$native_out" ] || { echo "native extension build missing: $native_out" >&2; exit 1; }
+    cp "$native_out" src/parsanol/_native.pyd
+    ;;
+
+  *)
+    echo "unsupported OS $os for the native extension" >&2
+    exit 1
+    ;;
+esac
+
+echo "vendored from parsanol-rs @${commit:0,12}: $(ls src/parsanol/lib) + $(ls src/parsanol/_native.*)"
