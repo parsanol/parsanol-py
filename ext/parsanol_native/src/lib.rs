@@ -2421,7 +2421,9 @@ fn shaped_ast_to_py(
         }
         AstNode::Bool(value) => PyOwned::new(
             py,
-            unsafe { ffi::PyBool_FromLong(i64::from(*value)) },
+            // `PyBool_FromLong` takes a C `long`: 32-bit on Windows (LLP64),
+            // 64-bit elsewhere — `c_long::from(bool)` is 0/1 on either.
+            unsafe { ffi::PyBool_FromLong(std::os::raw::c_long::from(*value)) },
         )
         .map(PyOwned::release),
         AstNode::Int(value) => PyOwned::new(
