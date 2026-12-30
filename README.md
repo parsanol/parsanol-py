@@ -167,6 +167,14 @@ plus a binary shaped-tree wire from the engine. Measurements, floors and
 the decomposition:
 [benchmarks/receipts/2026-12-27-parse-call-diet.md](benchmarks/receipts/2026-12-27-parse-call-diet.md).
 
+Re-verified on the published 1.8.34.0 wheel (2026-12-30; the 1.8.35.0
+parse path is identical): the flatten is ~21 µs at 1 KB and ~9.3 ms at
+100 KB, and no pure-Python decode variant beats `_json_lite` — a tuned
+container layer is within noise (paired median −0.03 µs), a pure-Python
+parser is 14× slower, and the cyclic GC's ~1.4 ms at 100 KB is a
+process-global side effect a library cannot take.
+[benchmarks/receipts/2026-12-30-parse-call-floor-1.8.34.md](benchmarks/receipts/2026-12-30-parse-call-floor-1.8.34.md).
+
 ## Releases
 
 parsanol is one product on **four runtimes**: **rs** (crates.io +
