@@ -1864,12 +1864,15 @@ struct MaskInner {
 /// A constrained-decoding mask session over one artifact entry and
 /// vocabulary. Holds the engine session; stepped with [`step`].
 ///
-/// The handle state lives directly in the pyclass cell: the methods take
-/// `&mut self`, so PyO3's per-object borrow flag (us ~2 ns) serializes a
-/// step — no `Mutex` lock/unlock per call (rs#1168 floor).
+/// The engine session lives behind a `parking_lot::Mutex` acquired through
+/// `MutexExt::lock_py_attached` (py#183): an uncontended lock is one atomic
+/// compare-exchange on the step path, and a contended one detaches from the
+/// interpreter while it waits — so concurrent calls on ONE session serialize
+/// on a free-threaded build instead of tripping a borrow error, while
+/// separate sessions still run in parallel (rs#1168 floor).
 #[pyclass(module = "parsanol._native")]
 struct MaskSession {
-    inner: MaskInner,
+    inner: Mutex<MaskInner>,
 }
 
 /// An owned Rust `String` copy of a Python `str` argument (UTF-8 by
@@ -1908,17 +1911,17 @@ fn open_mask_session<'py>(
         py.detach(move || SessionOracle::open_wire(&artifact, entry.as_deref(), vocab.as_deref()));
     let oracle = oracle.map_err(|message| raise_parsanol(py, message))?;
     Ok(MaskSession {
-        inner: MaskInner {
+        inner: Mutex::new(MaskInner {
             oracle: Some(oracle),
             wire_len: wire_len.unwrap_or(0),
-        },
+        }),
     })
 }
 
 impl MaskSession {
     #[inline]
     fn step_with_hint<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         prefix: &Bound<'py, PyAny>,
         wire_len: Option<usize>,
@@ -1966,18 +1969,20 @@ impl MaskSession {
             }));
         };
 
-        if self.inner.oracle.is_none() {
+        let mut guard = self.inner.lock_py_attached(py);
+        let inner = &mut *guard;
+        if inner.oracle.is_none() {
             return Err(raise_parsanol(py, "null mask handle or out pointer".into()));
         }
         if let Some(hint) = wire_len {
-            self.inner.wire_len = hint;
+            inner.wire_len = hint;
         }
-        if self.inner.wire_len == 0 {
+        if inner.wire_len == 0 {
             // Size the wire once (the wire length is fixed per session: the
             // session's trie word count). A zero-capacity call reports the
             // length only; on the advance path it does not move the prefix
             // (rs#1168).
-            let oracle = self.inner.oracle.as_mut().expect("checked non-null handle");
+            let oracle = inner.oracle.as_mut().expect("checked non-null handle");
             let needed = if advance {
                 oracle.mask_advance_into(text, &mut [])
             } else {
@@ -1989,9 +1994,9 @@ impl MaskSession {
                     "mask step failed: zero wire length".into(),
                 ));
             }
-            self.inner.wire_len = needed;
+            inner.wire_len = needed;
         }
-        let mut capacity = self.inner.wire_len;
+        let mut capacity = inner.wire_len;
         for _ in 0..3 {
             // The wire buffer is `PyBytes_FromStringAndSize(NULL, n)`: the C
             // API leaves those bytes uninitialised and the engine zeroes and
@@ -2010,7 +2015,7 @@ impl MaskSession {
             let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
             let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
             let needed = {
-                let oracle = self.inner.oracle.as_mut().expect("checked non-null handle");
+                let oracle = inner.oracle.as_mut().expect("checked non-null handle");
                 if advance {
                     oracle.mask_advance_into(text, slice)
                 } else {
@@ -2018,7 +2023,7 @@ impl MaskSession {
                 }
             };
             if needed == capacity {
-                self.inner.wire_len = capacity;
+                inner.wire_len = capacity;
                 return Ok(bytes);
             }
             if needed > capacity || (!advance && needed > 0) {
@@ -2027,7 +2032,7 @@ impl MaskSession {
                 // retried on the whole-prefix step — the advance path has
                 // already consumed the token.
                 capacity = needed;
-                self.inner.wire_len = needed;
+                inner.wire_len = needed;
                 drop(bytes);
                 continue;
             }
@@ -2059,7 +2064,7 @@ impl MaskSession {
     /// The next-step token bitmask at `prefix` (str or UTF-8 bytes), in the
     /// llguidance wire format, as Python `bytes`.
     fn step<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         prefix: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
@@ -2071,7 +2076,7 @@ impl MaskSession {
     /// `step(previous_prefix + token)`, with only the token touched per step
     /// (rs#1168: flat in the prefix length).
     fn advance<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         token: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyBytes>> {
@@ -2079,8 +2084,12 @@ impl MaskSession {
     }
 
     /// Release the engine session. Idempotent.
-    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(oracle) = self.inner.oracle.take() {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let oracle = {
+            let mut guard = self.inner.lock_py_attached(py);
+            guard.oracle.take()
+        };
+        if let Some(oracle) = oracle {
             py.detach(move || drop(oracle));
         }
         Ok(())
@@ -2089,7 +2098,7 @@ impl MaskSession {
 
 impl Drop for MaskSession {
     fn drop(&mut self) {
-        drop(self.inner.oracle.take());
+        drop(self.inner.get_mut().oracle.take());
     }
 }
 
@@ -2113,7 +2122,8 @@ fn mask_step<'py>(
     session: &Bound<'py, MaskSession>,
     prefix: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    session.borrow_mut().step_with_hint(py, prefix, None, false)
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.step_with_hint(py, prefix, None, false)
 }
 
 /// Advance a mask session by one chosen token: thin wrapper over
@@ -2124,7 +2134,8 @@ fn mask_advance<'py>(
     session: &Bound<'py, MaskSession>,
     token: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    session.borrow_mut().step_with_hint(py, token, None, true)
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.step_with_hint(py, token, None, true)
 }
 
 /// Hand a handle the extension does not own (the cdylib's opaque pointer
@@ -2164,9 +2175,8 @@ fn mask_step_dispatch<'py>(
     context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     if let Ok(session) = handle.cast::<MaskSession>() {
-        let out = session
-            .borrow_mut()
-            .step_with_hint(py, prefix, None, false)?;
+        let session = session.try_borrow().map_err(PyErr::from)?;
+        let out = session.step_with_hint(py, prefix, None, false)?;
         return Ok(out.into_any().unbind());
     }
     call_ctypes_fallback(py, "_mask_step_ctypes", handle, prefix, context)
@@ -2186,7 +2196,8 @@ fn mask_advance_dispatch<'py>(
     context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     if let Ok(session) = handle.cast::<MaskSession>() {
-        let out = session.borrow_mut().step_with_hint(py, token, None, true)?;
+        let session = session.try_borrow().map_err(PyErr::from)?;
+        let out = session.step_with_hint(py, token, None, true)?;
         return Ok(out.into_any().unbind());
     }
     call_ctypes_fallback(py, "_mask_advance_ctypes", handle, token, context)
@@ -2285,9 +2296,8 @@ fn dispatch_mask_call<'py>(
         let handle_obj = unsafe { Borrowed::from_ptr(py, handle) };
         let text_obj = unsafe { Borrowed::from_ptr(py, text) };
         if let Ok(session) = handle_obj.cast::<MaskSession>() {
-            let out = session
-                .borrow_mut()
-                .step_with_hint(py, &text_obj, None, advance)?;
+            let session = session.try_borrow().map_err(PyErr::from)?;
+            let out = session.step_with_hint(py, &text_obj, None, advance)?;
             return Ok(out.into_any().unbind());
         }
         let context_obj = context.map(|ptr| unsafe { Borrowed::from_ptr(py, ptr) });
@@ -2489,7 +2499,8 @@ fn register_dispatch_entries(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Release a mask session: thin wrapper over [`MaskSession::close`].
 #[pyfunction]
 fn mask_free<'py>(py: Python<'py>, session: &Bound<'py, MaskSession>) -> PyResult<()> {
-    session.borrow_mut().close(py)
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.close(py)
 }
 
 // ---------------------------------------------------------------------------
