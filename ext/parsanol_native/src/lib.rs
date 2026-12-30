@@ -8,10 +8,11 @@
 //!   `parsanol_parg_parse_prepared` / `parsanol_parg_parse`), with the
 //!   shaped-tree JSON wire deserialized straight into Python objects
 //!   (dict/list/str/int/float/bool/None) — never a Python `json` decode.
-//! * [`MaskSession`] — the engine's constrained-decoding mask session
-//!   (`parsanol_mask_open` / `parsanol_mask_step_into` /
-//!   `parsanol_mask_free`), stepped straight into the Python `bytes`
-//!   buffer: no ctypes, no per-call argtypes, no intermediate buffer.
+//! * [`MaskSession`] — the engine's constrained-decoding mask session,
+//!   owning the engine's `SessionOracle` and calling its Rust step entries
+//!   directly into the Python `bytes` buffer: no ctypes, no per-call
+//!   argtypes, no intermediate buffer, no C ABI wrapper or engine mutex in
+//!   the step path.
 //! * [`VmSession`] — the engine's edit-aware bytecode-VM parse session
 //!   (`parsanol::VmSession`, rs#1155): edits re-parse only the changed
 //!   region and return the shaped tree a fresh parse produces, with the
@@ -46,6 +47,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use parsanol::constrain::SessionOracle;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError};
 use pyo3::ffi;
@@ -55,6 +57,7 @@ use pyo3::types::{PyAny, PyBytes, PyDict, PyString};
 
 use parsanol::portable::{compile_bytecode, Edit, Grammar, Program};
 use parsanol::{AstArena, AstNode, NormalizeCache, VmSession as EngineVmSession};
+use pyo3::Borrowed;
 
 // ---------------------------------------------------------------------------
 // The engine C ABI, linked from the `parsanol` rlib.
@@ -80,28 +83,6 @@ unsafe extern "C" {
     fn parsanol_parg_artifact_load(bytes: *const u8, len: usize) -> *mut c_void;
     fn parsanol_parg_artifact_prepare(artifact: *const c_void, entry: *const c_char) -> *mut c_void;
     fn parsanol_parg_artifact_free(artifact: *mut c_void);
-    fn parsanol_mask_open(
-        artifact_json: *const c_char,
-        entry: *const c_char,
-        vocab_json: *const c_char,
-    ) -> *mut c_void;
-    fn parsanol_mask_step_into(
-        mask: *const c_void,
-        text: *const c_char,
-        len: usize,
-        out_buf: *mut u8,
-        out_cap: usize,
-        out_len: *mut usize,
-    ) -> c_int;
-    fn parsanol_mask_advance_into(
-        mask: *const c_void,
-        text: *const c_char,
-        len: usize,
-        out_buf: *mut u8,
-        out_cap: usize,
-        out_len: *mut usize,
-    ) -> c_int;
-    fn parsanol_mask_free(mask: *mut c_void);
     fn parsanol_c_last_error() -> *const c_char;
     fn parsanol_version() -> *const c_char;
 }
@@ -121,9 +102,6 @@ fn raise_parsanol(py: Python<'_>, message: String) -> PyErr {
     }
     NativeError::new_err(message)
 }
-
-/// `PARSANOL_ERROR_BUFFER_TOO_SMALL` (parsanol/src/ffi/c.rs).
-const BUFFER_TOO_SMALL: c_int = -6;
 
 /// Upper bound on cached prepared grammars. A runtime parses a handful of
 /// artifacts at most; the bound keeps one-off grammars from pinning handles
@@ -162,6 +140,66 @@ fn utf8_bytes<'py>(py: Python<'py>, text: &Bound<'py, PyString>) -> PyResult<Bou
     // object.
     let any: Bound<'py, PyAny> = unsafe { Bound::from_owned_ptr(py, pointer) };
     Ok(unsafe { any.cast_into_unchecked::<PyBytes>() })
+}
+
+/// `PyUnicode_AsUTF8AndSize` joined the stable ABI in CPython 3.10, so an
+/// abi3-py39 wheel cannot link it directly. It is resolved once at runtime
+/// (dlsym on Unix, `python3.dll` on Windows) and, when the running
+/// interpreter exports it, yields the string's UTF-8 bytes without the
+/// per-call `PyUnicode_AsUTF8String` allocation; Python 3.9 (or any
+/// runtime without the export) takes the copy path.
+type Utf8AndSize =
+    unsafe extern "C" fn(unicode: *mut ffi::PyObject, size: *mut ffi::Py_ssize_t) -> *const c_char;
+
+#[cfg(unix)]
+fn resolve_utf8_and_size() -> Option<Utf8AndSize> {
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    // RTLD_DEFAULT: the process-global symbol scope (-2 on macOS, NULL on
+    // ELF platforms).
+    #[cfg(target_os = "macos")]
+    let default_scope: *mut c_void = -2isize as *mut c_void;
+    #[cfg(not(target_os = "macos"))]
+    let default_scope: *mut c_void = ptr::null_mut();
+    let symbol = unsafe { dlsym(default_scope, c"PyUnicode_AsUTF8AndSize".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: the symbol CPython exports under that name is the documented
+    // `const char *PyUnicode_AsUTF8AndSize(PyObject *, Py_ssize_t *)`.
+    Some(unsafe { std::mem::transmute::<*mut c_void, Utf8AndSize>(symbol) })
+}
+
+#[cfg(windows)]
+fn resolve_utf8_and_size() -> Option<Utf8AndSize> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    let module_name: Vec<u16> = "python3.dll\0".encode_utf16().collect();
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let symbol = unsafe { GetProcAddress(module, c"PyUnicode_AsUTF8AndSize".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    // SAFETY: see the Unix resolver.
+    Some(unsafe { std::mem::transmute::<*mut c_void, Utf8AndSize>(symbol) })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn resolve_utf8_and_size() -> Option<Utf8AndSize> {
+    None
+}
+
+/// The resolved `PyUnicode_AsUTF8AndSize` (resolved once per process).
+fn utf8_and_size() -> Option<Utf8AndSize> {
+    static RESOLVED: OnceLock<Option<Utf8AndSize>> = OnceLock::new();
+    *RESOLVED.get_or_init(resolve_utf8_and_size)
 }
 
 /// `PyBytes` pointer + length without a copy.
@@ -1815,15 +1853,39 @@ impl PackedArtifact {
 // ---------------------------------------------------------------------------
 
 struct MaskInner {
-    raw: usize,
+    /// The engine session (rs#1168 floor): the compiled binding owns the
+    /// `SessionOracle` itself and calls the engine's Rust step entries
+    /// directly — no C ABI wrapper, no per-step UTF-8 re-validation and
+    /// no engine-side mutex in the step path. `None` once closed.
+    oracle: Option<SessionOracle>,
     wire_len: usize,
 }
 
 /// A constrained-decoding mask session over one artifact entry and
-/// vocabulary. Holds the engine handle; stepped with [`step`].
+/// vocabulary. Holds the engine session; stepped with [`step`].
+///
+/// The engine session lives behind a `parking_lot::Mutex` acquired through
+/// `MutexExt::lock_py_attached` (py#183): an uncontended lock is one atomic
+/// compare-exchange on the step path, and a contended one detaches from the
+/// interpreter while it waits — so concurrent calls on ONE session serialize
+/// on a free-threaded build instead of tripping a borrow error, while
+/// separate sessions still run in parallel (rs#1168 floor).
 #[pyclass(module = "parsanol._native")]
 struct MaskSession {
     inner: Mutex<MaskInner>,
+}
+
+/// An owned Rust `String` copy of a Python `str` argument (UTF-8 by
+/// construction). Interior NUL is refused with the message the C-string
+/// argument conversion gave.
+fn py_string_owned(py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<String> {
+    let bytes = utf8_bytes(py, text)?;
+    let (pointer, length) = bytes_view(py, &bytes)?;
+    let raw = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
+    if raw.contains(&0) {
+        return Err(NativeError::new_err("interior NUL in argument"));
+    }
+    String::from_utf8(raw.to_vec()).map_err(|_| NativeError::new_err("argument is not valid UTF-8"))
 }
 
 fn open_mask_session<'py>(
@@ -1833,51 +1895,31 @@ fn open_mask_session<'py>(
     vocab_json: Option<&Bound<'py, PyString>>,
     wire_len: Option<usize>,
 ) -> PyResult<MaskSession> {
-    let artifact = cstring_from_str(py, artifact_json)?;
+    let artifact = py_string_owned(py, artifact_json)?;
     let entry = match entry {
-        Some(text) => Some(cstring_from_str(py, text)?),
+        Some(text) => Some(py_string_owned(py, text)?),
         None => None,
     };
     let vocab = match vocab_json {
-        Some(text) => Some(cstring_from_str(py, text)?),
+        Some(text) => Some(py_string_owned(py, text)?),
         None => None,
     };
     // Opening decodes the artifact and builds the token trie: seconds at
     // 128k tokens, so the GIL is released for the whole call (ctypes did
     // the same).
-    let raw = py.detach(move || {
-        let entry_pointer = entry.as_ref().map_or(ptr::null(), |text| text.as_ptr());
-        let vocab_pointer = vocab.as_ref().map_or(ptr::null(), |text| text.as_ptr());
-        unsafe { parsanol_mask_open(artifact.as_ptr(), entry_pointer, vocab_pointer) as usize }
-    });
-    if raw == 0 {
-        let message = unsafe { engine_last_error() };
-        let message = if message.is_empty() {
-            "mask handle unavailable".to_string()
-        } else {
-            message
-        };
-        return Err(raise_parsanol(py, message));
-    }
+    let oracle =
+        py.detach(move || SessionOracle::open_wire(&artifact, entry.as_deref(), vocab.as_deref()));
+    let oracle = oracle.map_err(|message| raise_parsanol(py, message))?;
     Ok(MaskSession {
         inner: Mutex::new(MaskInner {
-            raw,
+            oracle: Some(oracle),
             wire_len: wire_len.unwrap_or(0),
         }),
     })
 }
 
-fn mask_step_error(py: Python<'_>, rc: c_int) -> PyErr {
-    let message = unsafe { engine_last_error() };
-    let message = if message.is_empty() {
-        format!("mask step failed (rc={rc})")
-    } else {
-        message
-    };
-    raise_parsanol(py, message)
-}
-
 impl MaskSession {
+    #[inline]
     fn step_with_hint<'py>(
         &self,
         py: Python<'py>,
@@ -1885,60 +1927,77 @@ impl MaskSession {
         wire_len: Option<usize>,
         advance: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        // The prefix (or, on the advance path, the chosen token) as bytes: a
-        // str is UTF-8 encoded (the same strict encode the ctypes path
-        // does), bytes are borrowed in place.
+        // The prefix (or, on the advance path, the chosen token) as UTF-8
+        // text: a Python `str` is UTF-8 by construction (CPython validates
+        // it on encode); bytes must be valid UTF-8, exactly as the C ABI
+        // required. The compiled binding calls the engine's Rust step
+        // entries directly — no C ABI wrapper, no per-step re-validation and
+        // no engine-side mutex (rs#1168 floor).
         let mut _encoded: Option<Bound<'py, PyBytes>> = None;
-        let (text_pointer, text_length): (*const c_char, usize) =
-            if let Ok(text) = prefix.cast::<PyString>() {
+        let text: &str = if let Ok(text) = prefix.cast::<PyString>() {
+            if let Some(as_utf8) = utf8_and_size() {
+                // The string's UTF-8 bytes in place: the pointer lives in
+                // the `str` object (or its cached UTF-8 form), which the
+                // call frame keeps alive for the whole call.
+                let mut length: ffi::Py_ssize_t = 0;
+                let pointer = unsafe { as_utf8(text.as_ptr(), &mut length) };
+                if pointer.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let raw =
+                    unsafe { std::slice::from_raw_parts(pointer as *const u8, length as usize) };
+                // SAFETY: `PyUnicode_AsUTF8AndSize` returns UTF-8.
+                unsafe { std::str::from_utf8_unchecked(raw) }
+            } else {
                 let bytes = utf8_bytes(py, text)?;
                 let (pointer, length) = bytes_view(py, &bytes)?;
+                let raw = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
                 _encoded = Some(bytes);
-                (pointer as *const c_char, length)
-            } else if let Ok(bytes) = prefix.cast::<PyBytes>() {
-                let (pointer, length) = bytes_view(py, bytes)?;
-                (pointer as *const c_char, length)
+                // SAFETY: `PyUnicode_AsUTF8String` produces UTF-8.
+                unsafe { std::str::from_utf8_unchecked(raw) }
+            }
+        } else if let Ok(bytes) = prefix.cast::<PyBytes>() {
+            let (pointer, length) = bytes_view(py, bytes)?;
+            let raw = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
+            std::str::from_utf8(raw)
+                .map_err(|_| raise_parsanol(py, "prefix text is not valid UTF-8".into()))?
+        } else {
+            return Err(PyTypeError::new_err(if advance {
+                "token must be str or bytes"
             } else {
-                return Err(PyTypeError::new_err(if advance {
-                    "token must be str or bytes"
-                } else {
-                    "prefix must be str or bytes"
-                }));
-            };
+                "prefix must be str or bytes"
+            }));
+        };
 
         let mut guard = self.inner.lock_py_attached(py);
-        if guard.raw == 0 {
+        let inner = &mut *guard;
+        if inner.oracle.is_none() {
             return Err(raise_parsanol(py, "null mask handle or out pointer".into()));
         }
         if let Some(hint) = wire_len {
-            guard.wire_len = hint;
+            inner.wire_len = hint;
         }
-        let raw = guard.raw;
-        let mut out_len: usize = 0;
-        if guard.wire_len == 0 {
+        if inner.wire_len == 0 {
             // Size the wire once (the wire length is fixed per session: the
-            // session's trie word count); a wrong hint retries below. On the
-            // advance path a zero-capacity call only reports the length and
-            // does not move the prefix (rs#1168).
-            let rc = unsafe {
-                mask_call(
-                    advance,
-                    raw as *const c_void,
-                    text_pointer,
-                    text_length,
-                    ptr::null_mut(),
-                    0,
-                    &mut out_len,
-                )
+            // session's trie word count). A zero-capacity call reports the
+            // length only; on the advance path it does not move the prefix
+            // (rs#1168).
+            let oracle = inner.oracle.as_mut().expect("checked non-null handle");
+            let needed = if advance {
+                oracle.mask_advance_into(text, &mut [])
+            } else {
+                oracle.mask_for_wire_into(text, &mut [])
             };
-            if rc != 0 && rc != BUFFER_TOO_SMALL {
-                return Err(mask_step_error(py, rc));
+            if needed == 0 {
+                return Err(raise_parsanol(
+                    py,
+                    "mask step failed: zero wire length".into(),
+                ));
             }
-            guard.wire_len = out_len;
+            inner.wire_len = needed;
         }
-        let mut capacity = guard.wire_len;
+        let mut capacity = inner.wire_len;
         for _ in 0..3 {
-            let mut written: usize = 0;
             // The wire buffer is `PyBytes_FromStringAndSize(NULL, n)`: the C
             // API leaves those bytes uninitialised and the engine zeroes and
             // fills the wire in place — no second zero-fill of the buffer
@@ -1954,52 +2013,35 @@ impl MaskSession {
             let bytes: Bound<'py, PyBytes> =
                 unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
             let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
-            let rc = unsafe {
-                mask_call(
-                    advance,
-                    raw as *const c_void,
-                    text_pointer,
-                    text_length,
-                    buffer,
-                    capacity,
-                    &mut written,
-                )
+            let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+            let needed = {
+                let oracle = inner.oracle.as_mut().expect("checked non-null handle");
+                if advance {
+                    oracle.mask_advance_into(text, slice)
+                } else {
+                    oracle.mask_for_wire_into(text, slice)
+                }
             };
-            if rc == 0 && written == capacity {
-                guard.wire_len = capacity;
+            if needed == capacity {
+                inner.wire_len = capacity;
                 return Ok(bytes);
             }
-            if rc == 0 || rc == BUFFER_TOO_SMALL {
-                if written == capacity {
-                    break;
-                }
-                capacity = written;
-                guard.wire_len = written;
+            if needed > capacity || (!advance && needed > 0) {
+                // A short buffer is refused without side effects; a shorter
+                // wire than the buffer (a stale/oversized hint) can only be
+                // retried on the whole-prefix step — the advance path has
+                // already consumed the token.
+                capacity = needed;
+                inner.wire_len = needed;
                 drop(bytes);
                 continue;
             }
-            return Err(mask_step_error(py, rc));
+            break;
         }
-        Err(raise_parsanol(py, "mask step failed: unstable wire length".into()))
-    }
-}
-
-/// One engine call: the whole-prefix step (`step_into`), or the incremental
-/// token advance (`advance_into`, rs#1168).
-#[inline]
-unsafe fn mask_call(
-    advance: bool,
-    mask: *const c_void,
-    text: *const c_char,
-    len: usize,
-    out_buf: *mut u8,
-    out_cap: usize,
-    out_len: *mut usize,
-) -> c_int {
-    if advance {
-        unsafe { parsanol_mask_advance_into(mask, text, len, out_buf, out_cap, out_len) }
-    } else {
-        unsafe { parsanol_mask_step_into(mask, text, len, out_buf, out_cap, out_len) }
+        Err(raise_parsanol(
+            py,
+            "mask step failed: unstable wire length".into(),
+        ))
     }
 }
 
@@ -2043,12 +2085,12 @@ impl MaskSession {
 
     /// Release the engine session. Idempotent.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let raw = {
+        let oracle = {
             let mut guard = self.inner.lock_py_attached(py);
-            std::mem::replace(&mut guard.raw, 0)
+            guard.oracle.take()
         };
-        if raw != 0 {
-            py.detach(move || unsafe { parsanol_mask_free(raw as *mut c_void) });
+        if let Some(oracle) = oracle {
+            py.detach(move || drop(oracle));
         }
         Ok(())
     }
@@ -2056,10 +2098,7 @@ impl MaskSession {
 
 impl Drop for MaskSession {
     fn drop(&mut self) {
-        let raw = std::mem::replace(&mut self.inner.get_mut().raw, 0);
-        if raw != 0 {
-            unsafe { parsanol_mask_free(raw as *mut c_void) };
-        }
+        drop(self.inner.get_mut().oracle.take());
     }
 }
 
@@ -2083,7 +2122,8 @@ fn mask_step<'py>(
     session: &Bound<'py, MaskSession>,
     prefix: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    session.borrow().step_with_hint(py, prefix, None, false)
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.step_with_hint(py, prefix, None, false)
 }
 
 /// Advance a mask session by one chosen token: thin wrapper over
@@ -2094,7 +2134,8 @@ fn mask_advance<'py>(
     session: &Bound<'py, MaskSession>,
     token: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    session.borrow().step_with_hint(py, token, None, true)
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.step_with_hint(py, token, None, true)
 }
 
 /// Hand a handle the extension does not own (the cdylib's opaque pointer
@@ -2126,7 +2167,7 @@ fn call_ctypes_fallback<'py>(
 /// the llguidance wire format: bit i of word i/32 (packed little-endian u32
 /// words) = token i allowed, as Python `bytes`.
 #[pyfunction]
-#[pyo3(signature = (handle, prefix, *, context=None))]
+#[pyo3(name = "_mask_step_dispatch_generic", signature = (handle, prefix, *, context=None))]
 fn mask_step_dispatch<'py>(
     py: Python<'py>,
     handle: &Bound<'py, PyAny>,
@@ -2134,7 +2175,8 @@ fn mask_step_dispatch<'py>(
     context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     if let Ok(session) = handle.cast::<MaskSession>() {
-        let out = session.borrow().step_with_hint(py, prefix, None, false)?;
+        let session = session.try_borrow().map_err(PyErr::from)?;
+        let out = session.step_with_hint(py, prefix, None, false)?;
         return Ok(out.into_any().unbind());
     }
     call_ctypes_fallback(py, "_mask_step_ctypes", handle, prefix, context)
@@ -2146,7 +2188,7 @@ fn mask_step_dispatch<'py>(
 /// Append the chosen token's text to the session's own prefix and return the
 /// next-step token bitmask at the extended prefix, as Python `bytes`.
 #[pyfunction]
-#[pyo3(signature = (handle, token, *, context=None))]
+#[pyo3(name = "_mask_advance_dispatch_generic", signature = (handle, token, *, context=None))]
 fn mask_advance_dispatch<'py>(
     py: Python<'py>,
     handle: &Bound<'py, PyAny>,
@@ -2154,16 +2196,311 @@ fn mask_advance_dispatch<'py>(
     context: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     if let Ok(session) = handle.cast::<MaskSession>() {
-        let out = session.borrow().step_with_hint(py, token, None, true)?;
+        let session = session.try_borrow().map_err(PyErr::from)?;
+        let out = session.step_with_hint(py, token, None, true)?;
         return Ok(out.into_any().unbind());
     }
     call_ctypes_fallback(py, "_mask_advance_ctypes", handle, token, context)
 }
 
+// ---------------------------------------------------------------------------
+// Raw METH_FASTCALL dispatch entries (rs#1168 floor)
+// ---------------------------------------------------------------------------
+//
+// The official cell calls `mask_step(handle, prefix, context=ctx)` once per
+// token. On abi3-py39 PyO3 generates METH_VARARGS|METH_KEYWORDS entries: the
+// call site wraps the arguments and PyO3's generic extractor parses them
+// (measured ~85-125 ns per step for the `context=` keyword alone). CPython
+// 3.10+ implements the PEP 590 vectorcall convention for
+// `METH_FASTCALL | METH_KEYWORDS` (part of the stable ABI from 3.10), which
+// hands `(args, nargs, kwnames)` straight to the callee. Those raw entries
+// are registered as `mask_step_dispatch` / `mask_advance_dispatch` when the
+// running interpreter is >= 3.10; every other call form (keywords for
+// `handle`/`prefix`, extra or missing arguments, Python 3.9) goes to the
+// PyO3-generated `_mask_*_dispatch_generic` entry, which answers with its
+// own errors.
+
+/// CPython `methodobject.h` call-convention flags (stable ABI from 3.10;
+/// pyo3-ffi hides them under abi3-py39).
+const METH_FASTCALL_FLAG: c_int = 0x0080;
+const METH_KEYWORDS_FLAG: c_int = 0x0002;
+
+/// The `METH_FASTCALL | METH_KEYWORDS` signature: positional argument
+/// pointers followed by the keyword values, with `kwnames` the tuple of
+/// keyword names (NULL when no keywords were passed).
+type FastcallWithKeywords = unsafe extern "C" fn(
+    slf: *mut ffi::PyObject,
+    args: *const *mut ffi::PyObject,
+    nargs: ffi::Py_ssize_t,
+    kwnames: *mut ffi::PyObject,
+) -> *mut ffi::PyObject;
+
+/// `context` as a NUL-terminated ASCII string.
+const CONTEXT_KEYWORD: &[u8] = b"context\0";
+
+/// Whether a keyword name object is `"context"`.
+fn is_context_keyword(name: *mut ffi::PyObject) -> bool {
+    // CPython interns keyword names, so `PyUnicode_InternFromString` yields
+    // the same object as the call site's name (pointer equality); the ASCII
+    // compare covers any non-interned name and other runtimes. The interned
+    // object is a leaked module-lifetime reference.
+    static INTERNED: OnceLock<usize> = OnceLock::new();
+    let interned = *INTERNED.get_or_init(|| unsafe {
+        ffi::PyUnicode_InternFromString(CONTEXT_KEYWORD.as_ptr() as *const c_char) as usize
+    });
+    if name as usize == interned {
+        return true;
+    }
+    unsafe {
+        ffi::PyUnicode_CompareWithASCIIString(name, CONTEXT_KEYWORD.as_ptr() as *const c_char) == 0
+    }
+}
+
+/// The keyword values of a fastcall call: `Ok(None)` when no keyword was
+/// passed, `Ok(Some(value))` for a sole `context=` keyword, `Err(())` for
+/// any other keyword form (the generic entry answers).
+unsafe fn fastcall_context(
+    args: *const *mut ffi::PyObject,
+    nargs: ffi::Py_ssize_t,
+    kwnames: *mut ffi::PyObject,
+) -> Result<Option<*mut ffi::PyObject>, ()> {
+    if kwnames.is_null() {
+        return Ok(None);
+    }
+    if unsafe { ffi::PyTuple_Size(kwnames) } != 1 {
+        return Err(());
+    }
+    let name = unsafe { ffi::PyTuple_GetItem(kwnames, 0) };
+    if name.is_null() || !is_context_keyword(name) {
+        return Err(());
+    }
+    // The keyword value for `kwnames[i]` sits at `args[nargs + i]`.
+    Ok(Some(unsafe { *args.add(nargs as usize) }))
+}
+
+/// One `(handle, text, context)` dispatch: a compiled `MaskSession` steps
+/// (or advances) directly; any other handle goes to the Python
+/// `_ffi._mask_*_ctypes` fallback with the same `context`.
+#[inline]
+fn dispatch_mask_call<'py>(
+    py: Python<'py>,
+    handle: *mut ffi::PyObject,
+    text: *mut ffi::PyObject,
+    context: Option<*mut ffi::PyObject>,
+    advance: bool,
+) -> *mut ffi::PyObject {
+    let result: PyResult<Py<PyAny>> = (|| {
+        // SAFETY: the caller (a CPython call frame) holds borrowed argument
+        // references valid for the whole call; `Borrowed` neither takes a
+        // new reference nor drops one.
+        let handle_obj = unsafe { Borrowed::from_ptr(py, handle) };
+        let text_obj = unsafe { Borrowed::from_ptr(py, text) };
+        if let Ok(session) = handle_obj.cast::<MaskSession>() {
+            let session = session.try_borrow().map_err(PyErr::from)?;
+            let out = session.step_with_hint(py, &text_obj, None, advance)?;
+            return Ok(out.into_any().unbind());
+        }
+        let context_obj = context.map(|ptr| unsafe { Borrowed::from_ptr(py, ptr) });
+        let fallback = if advance {
+            "_mask_advance_ctypes"
+        } else {
+            "_mask_step_ctypes"
+        };
+        call_ctypes_fallback(
+            py,
+            fallback,
+            &handle_obj,
+            &text_obj,
+            context_obj.as_ref().map(|value| &**value),
+        )
+    })();
+    match result {
+        Ok(out) => out.into_ptr(),
+        Err(error) => {
+            error.restore(py);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Hand a non-standard call form (`handle=`, `prefix=`, extra arguments) to
+/// the PyO3-generated generic entry with the original arguments intact.
+unsafe fn call_generic_entry(
+    py: Python<'_>,
+    entry: &str,
+    args: *const *mut ffi::PyObject,
+    nargs: ffi::Py_ssize_t,
+    kwnames: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    let result: PyResult<*mut ffi::PyObject> = (|| {
+        let module = py.import("parsanol._native")?;
+        let function = module.getattr(entry)?;
+        let positional = unsafe { ffi::PyTuple_New(nargs) };
+        if positional.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        for i in 0..nargs {
+            let item = unsafe { *args.add(i as usize) };
+            unsafe { ffi::Py_INCREF(item) };
+            if unsafe { ffi::PyTuple_SetItem(positional, i, item) } != 0 {
+                unsafe { ffi::Py_DECREF(positional) };
+                return Err(PyErr::fetch(py));
+            }
+        }
+        let keywords = unsafe { ffi::PyDict_New() };
+        if keywords.is_null() {
+            unsafe { ffi::Py_DECREF(positional) };
+            return Err(PyErr::fetch(py));
+        }
+        if !kwnames.is_null() {
+            let count = unsafe { ffi::PyTuple_Size(kwnames) };
+            for i in 0..count {
+                let name = unsafe { ffi::PyTuple_GetItem(kwnames, i) };
+                let value = unsafe { *args.add((nargs + i) as usize) };
+                if unsafe { ffi::PyDict_SetItem(keywords, name, value) } != 0 {
+                    unsafe {
+                        ffi::Py_DECREF(positional);
+                        ffi::Py_DECREF(keywords);
+                    }
+                    return Err(PyErr::fetch(py));
+                }
+            }
+        }
+        let out = unsafe { ffi::PyObject_Call(function.as_ptr(), positional, keywords) };
+        unsafe {
+            ffi::Py_DECREF(positional);
+            ffi::Py_DECREF(keywords);
+        }
+        if out.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(out)
+    })();
+    match result {
+        Ok(out) => out,
+        Err(error) => {
+            error.restore(py);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// The fast `mask_step(handle, prefix, *, context=None)` entry: two
+/// positional arguments plus at most the `context` keyword take the direct
+/// path; anything else is handed to the generic entry.
+unsafe extern "C" fn mask_step_fastcall(
+    _slf: *mut ffi::PyObject,
+    args: *const *mut ffi::PyObject,
+    nargs: ffi::Py_ssize_t,
+    kwnames: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    let py = unsafe { Python::assume_attached() };
+    if nargs == 2 {
+        if let Ok(context) = unsafe { fastcall_context(args, nargs, kwnames) } {
+            let (handle, prefix) = unsafe { (*args, *args.add(1)) };
+            return dispatch_mask_call(py, handle, prefix, context, false);
+        }
+    }
+    unsafe { call_generic_entry(py, "_mask_step_dispatch_generic", args, nargs, kwnames) }
+}
+
+/// The fast `mask_advance(handle, token, *, context=None)` entry: the
+/// [`mask_step_fastcall`] shape for the incremental token step.
+unsafe extern "C" fn mask_advance_fastcall(
+    _slf: *mut ffi::PyObject,
+    args: *const *mut ffi::PyObject,
+    nargs: ffi::Py_ssize_t,
+    kwnames: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    let py = unsafe { Python::assume_attached() };
+    if nargs == 2 {
+        if let Ok(context) = unsafe { fastcall_context(args, nargs, kwnames) } {
+            let (handle, token) = unsafe { (*args, *args.add(1)) };
+            return dispatch_mask_call(py, handle, token, context, true);
+        }
+    }
+    unsafe { call_generic_entry(py, "_mask_advance_dispatch_generic", args, nargs, kwnames) }
+}
+
+/// A `PyMethodDef` for a `METH_FASTCALL | METH_KEYWORDS` module function.
+/// `name` and `doc` are NUL-terminated byte strings.
+fn fastcall_method_def(
+    name: &'static [u8],
+    function: FastcallWithKeywords,
+    doc: &'static [u8],
+) -> ffi::PyMethodDef {
+    // SAFETY: `PyMethodDefPointer` is a union of function-pointer variants
+    // (pointer-sized); the fastcall function pointer is one such pointer,
+    // paired with the `METH_FASTCALL | METH_KEYWORDS` flags above. The
+    // union's fields are private to pyo3-ffi on abi3-py39 (which hides the
+    // fastcall variants), hence the transmute.
+    let method =
+        unsafe { std::mem::transmute::<FastcallWithKeywords, ffi::PyMethodDefPointer>(function) };
+    ffi::PyMethodDef {
+        ml_name: name.as_ptr() as *const c_char,
+        ml_meth: method,
+        ml_flags: METH_FASTCALL_FLAG | METH_KEYWORDS_FLAG,
+        ml_doc: doc.as_ptr() as *const c_char,
+    }
+}
+
+/// Whether the running interpreter's stable ABI covers `METH_FASTCALL`
+/// (CPython >= 3.10). `Py_GetVersion()` reports e.g. "3.10.5 (main, ...)".
+fn runtime_supports_fastcall() -> bool {
+    let version = unsafe { ffi::Py_GetVersion() };
+    if version.is_null() {
+        return false;
+    }
+    let text = unsafe { CStr::from_ptr(version) }.to_string_lossy();
+    let mut parts = text.split(|c: char| !c.is_ascii_digit());
+    let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor) >= (3, 10)
+}
+
+/// Publish `mask_step_dispatch` / `mask_advance_dispatch`: the raw fastcall
+/// entries on Python >= 3.10, or the PyO3-generated generic entries under
+/// the public names on Python 3.9.
+fn register_dispatch_entries(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    if runtime_supports_fastcall() {
+        // CPython's `PyCFunction_NewEx` (called by `PyModule_AddFunctions`)
+        // keeps the POINTER to the `PyMethodDef` in the function object's
+        // `m_ml` — the definitions must outlive the module, so they are
+        // leaked once here.
+        let defs: &'static mut [ffi::PyMethodDef] = Box::leak(
+            vec![
+                fastcall_method_def(
+                    b"mask_step_dispatch\0",
+                    mask_step_fastcall,
+                    b"mask_step_dispatch(handle, prefix, *, context=None)\n--\n\nThe next-step token bitmask at `prefix` (the consumed text so far), `bytes`.",
+                ),
+                fastcall_method_def(
+                    b"mask_advance_dispatch\0",
+                    mask_advance_fastcall,
+                    b"mask_advance_dispatch(handle, token, *, context=None)\n--\n\nAppend the chosen token to the session's own prefix and return the next-step token bitmask, `bytes`.",
+                ),
+                ffi::PyMethodDef::zeroed(),
+            ]
+            .into_boxed_slice(),
+        );
+        let status = unsafe { ffi::PyModule_AddFunctions(module.as_ptr(), defs.as_mut_ptr()) };
+        if status != 0 {
+            return Err(PyErr::fetch(module.py()));
+        }
+    } else {
+        let step = module.getattr("_mask_step_dispatch_generic")?;
+        module.add("mask_step_dispatch", step)?;
+        let advance = module.getattr("_mask_advance_dispatch_generic")?;
+        module.add("mask_advance_dispatch", advance)?;
+    }
+    Ok(())
+}
+
 /// Release a mask session: thin wrapper over [`MaskSession::close`].
 #[pyfunction]
 fn mask_free<'py>(py: Python<'py>, session: &Bound<'py, MaskSession>) -> PyResult<()> {
-    session.borrow().close(py)
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.close(py)
 }
 
 // ---------------------------------------------------------------------------
@@ -3011,6 +3348,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(mask_advance, module)?)?;
     module.add_function(wrap_pyfunction!(mask_step_dispatch, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance_dispatch, module)?)?;
+    register_dispatch_entries(module)?;
     module.add_function(wrap_pyfunction!(mask_free, module)?)?;
     module.add_function(wrap_pyfunction!(engine_version, module)?)?;
     module.add_function(wrap_pyfunction!(shutdown_parser_worker, module)?)?;
