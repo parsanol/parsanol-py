@@ -40,6 +40,17 @@ unsafe extern "C" {
     fn parsanol_parg_parse(grammar_json: *const c_char, input: *const c_char) -> *mut c_char;
     fn parsanol_parg_parse_prepared(prepared: *const c_void, input: *const c_char)
         -> *mut c_char;
+    fn parsanol_parg_parse_binary(
+        grammar_json: *const c_char,
+        input: *const c_char,
+        out_len: *mut usize,
+    ) -> *mut u8;
+    fn parsanol_parg_parse_prepared_binary(
+        prepared: *const c_void,
+        input: *const c_char,
+        out_len: *mut usize,
+    ) -> *mut u8;
+    fn parsanol_parg_binary_free(bytes: *mut u8, len: usize);
     fn parsanol_parg_free(pointer: *mut c_char);
     fn parsanol_parg_artifact_load(bytes: *const u8, len: usize) -> *mut c_void;
     fn parsanol_parg_artifact_prepare(artifact: *const c_void, entry: *const c_char) -> *mut c_void;
@@ -313,9 +324,27 @@ fn prepared_grammar<'py>(
 /// `parsanol._ffi.parse_shaped`).
 ///
 /// The engine call releases the GIL (like a ctypes call does); the wire is
-/// deserialized straight into Python objects by this extension.
+/// the engine's binary shaped-tree wire (rs#1172), deserialized straight
+/// into Python objects by this extension.
 #[pyfunction]
 fn parse_shaped<'py>(
+    py: Python<'py>,
+    grammar_json: &Bound<'py, PyString>,
+    input_text: &Bound<'py, PyString>,
+) -> PyResult<Py<PyAny>> {
+    let prepared = prepared_grammar(py, grammar_json)?;
+    let input_bytes = utf8_bytes(py, input_text)?;
+    let (input_pointer, _) = bytes_view(py, &input_bytes)?;
+    let value = parse_prepared_binary(py, &prepared, input_pointer)?;
+    drop(input_bytes);
+    Ok(value.unwrap_or_else(|| py.None()))
+}
+
+/// The JSON-wire twin of [`parse_shaped`] (the 1.8.36 path, kept for the
+/// wire A/B and as the reference the binary decoder is checked against):
+/// the same parse through `parsanol_parg_parse_prepared`'s JSON wire.
+#[pyfunction]
+fn parse_shaped_json<'py>(
     py: Python<'py>,
     grammar_json: &Bound<'py, PyString>,
     input_text: &Bound<'py, PyString>,
@@ -1005,6 +1034,594 @@ fn json_wire_to_py<'py>(py: Python<'py>, wire: &[u8]) -> PyResult<Bound<'py, PyA
 }
 
 // ---------------------------------------------------------------------------
+// Binary shaped-tree wire (PSW1) -> Python objects (parsanol-rs#1172)
+// ---------------------------------------------------------------------------
+//
+// The engine's `parsanol_parg_parse*_binary` doors return the shaped tree
+// as typed tokens with per-wire key/string/shape tables
+// (`parsanol/src/parg/binary_wire.rs` is the format's reference). One
+// pass over the bytes builds the Python objects: no JSON scan, no escape
+// handling, no number spelling; the table strings are interned in a
+// bounded cross-call cache (Python `str`s are immutable, so the same
+// object for the same bytes is transparent to callers) and each key
+// string's hash is computed once for the process.
+
+/// The wire's magic (`parsanol/src/parg/binary_wire.rs::MAGIC`).
+const BINARY_WIRE_MAGIC: &[u8; 4] = b"PSW1";
+
+const WIRE_NULL: u8 = 0x00;
+const WIRE_FALSE: u8 = 0x01;
+const WIRE_TRUE: u8 = 0x02;
+const WIRE_INT: u8 = 0x03;
+const WIRE_UINT: u8 = 0x04;
+const WIRE_FLOAT: u8 = 0x05;
+const WIRE_STRING: u8 = 0x06;
+const WIRE_ARRAY: u8 = 0x07;
+const WIRE_OBJECT: u8 = 0x08;
+
+/// Slots of the cross-call string intern cache (a direct-mapped cache;
+/// the shaped tree repeats a small key vocabulary and, on a repeated
+/// input, its span strings hit too).
+const STRING_CACHE_SLOTS: usize = 1024;
+
+struct StringSlot {
+    text: Box<[u8]>,
+    python: PyPtr,
+}
+
+/// A bounded, direct-mapped cache of interned Python `str` objects by
+/// their UTF-8 bytes. Every entry holds one owned reference; eviction
+/// releases it (the decode holds the GIL). The cache is only touched from
+/// decode calls (which hold the GIL), so its mutex is uncontended.
+struct StringCache {
+    slots: Vec<Option<StringSlot>>,
+}
+
+impl StringCache {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(STRING_CACHE_SLOTS);
+        slots.resize_with(STRING_CACHE_SLOTS, || None);
+        StringCache { slots }
+    }
+
+    #[inline]
+    fn slot(text: &[u8]) -> usize {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in text {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (hash as usize) & (STRING_CACHE_SLOTS - 1)
+    }
+
+    /// The cached `str` for `text` as a NEW reference. A miss creates the
+    /// object and caches a reference to it.
+    fn intern(&mut self, py: Python<'_>, text: &[u8]) -> PyResult<PyPtr> {
+        let slot_index = Self::slot(text);
+        if let Some(slot) = &self.slots[slot_index] {
+            if slot.text.as_ref() == text {
+                let pointer = slot.python;
+                unsafe { ffi::Py_IncRef(pointer) };
+                return Ok(pointer);
+            }
+        }
+        let pointer = unicode_new(py, text)?;
+        unsafe { ffi::Py_IncRef(pointer) };
+        let replaced = self.slots[slot_index].replace(StringSlot {
+            text: text.to_vec().into_boxed_slice(),
+            python: pointer,
+        });
+        if let Some(old) = replaced {
+            unsafe { ffi::Py_DecRef(old.python) };
+        }
+        Ok(pointer)
+    }
+}
+
+// SAFETY: every Python reference in the cache is only touched while the
+// GIL is held (the decode calls and the eviction paths), and the cache is
+// guarded by its mutex.
+unsafe impl Send for StringCache {}
+
+static STRING_CACHE: OnceLock<Mutex<StringCache>> = OnceLock::new();
+
+fn string_cache() -> &'static Mutex<StringCache> {
+    STRING_CACHE.get_or_init(|| Mutex::new(StringCache::new()))
+}
+
+/// The process's cached Python small integers 0..=256 (the objects
+/// `PyLong_FromLongLong` would return anyway, held once so the decoder
+/// can answer with an incref instead of a libpython call per number).
+const SMALL_INT_LIMIT: usize = 256;
+
+struct SmallInts {
+    values: [PyPtr; SMALL_INT_LIMIT + 1],
+}
+
+// SAFETY: the cached ints are CPython's own small-int objects (immortal
+// for the interpreter's life); the table is read-only after init, under
+// the GIL.
+unsafe impl Send for SmallInts {}
+unsafe impl Sync for SmallInts {}
+
+static SMALL_INTS: OnceLock<SmallInts> = OnceLock::new();
+
+fn small_ints(py: Python<'_>) -> PyResult<&'static SmallInts> {
+    if let Some(ints) = SMALL_INTS.get() {
+        return Ok(ints);
+    }
+    let mut values = [ptr::null_mut(); SMALL_INT_LIMIT + 1];
+    for (value, slot) in values.iter_mut().enumerate() {
+        let pointer = unsafe { ffi::PyLong_FromLongLong(value as i64) };
+        if pointer.is_null() {
+            for &created in values.iter().take(value) {
+                unsafe { ffi::Py_DecRef(created) };
+            }
+            return Err(PyErr::fetch(py));
+        }
+        *slot = pointer;
+    }
+    Ok(SMALL_INTS.get_or_init(|| SmallInts { values }))
+}
+
+/// One object shape: the slice of wire key indices in the shared
+/// `shape_keys` array.
+#[derive(Clone, Copy)]
+struct Shape {
+    offset: u32,
+    arity: u32,
+}
+
+/// The decoded wire tables: the Python key and string objects, the
+/// shapes, and the shared `shape_keys` pointers. A `WirePlan` owns one
+/// reference to every key and string; the decode borrows them for its
+/// duration while its `Arc` keeps the plan alive.
+struct WirePlan {
+    header: Box<[u8]>,
+    keys: Vec<PyPtr>,
+    strings: Vec<PyPtr>,
+    shapes: Vec<Shape>,
+    shape_keys: Vec<PyPtr>,
+}
+
+// SAFETY: the Python references are only touched (and released) while the
+// GIL is held; the plan itself is immutable after construction.
+unsafe impl Send for WirePlan {}
+unsafe impl Sync for WirePlan {}
+
+impl Drop for WirePlan {
+    fn drop(&mut self) {
+        for &pointer in self.strings.iter().chain(self.keys.iter()) {
+            unsafe { ffi::Py_DecRef(pointer) };
+        }
+    }
+}
+
+/// The bounded cross-call cache of decoded wire tables: the same grammar
+/// and document repeat the same key/string/shape table bytes, and the
+/// decode reuses the plan (and its already-interned Python strings)
+/// instead of re-reading and re-interning every table entry.
+const PLAN_CACHE_ENTRIES: usize = 8;
+
+struct PlanCache {
+    plans: Vec<Arc<WirePlan>>,
+}
+
+static PLAN_CACHE: OnceLock<Mutex<PlanCache>> = OnceLock::new();
+
+fn plan_cache() -> &'static Mutex<PlanCache> {
+    PLAN_CACHE.get_or_init(|| Mutex::new(PlanCache { plans: Vec::new() }))
+}
+
+#[inline]
+fn read_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
+    let mut value: u64 = 0;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes.get(*pos).ok_or("truncated binary wire")?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return Err("varint overflow");
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return Err("varint overflow");
+        }
+    }
+}
+
+/// Skip over the three wire tables, returning the offset at which the
+/// root value encoding starts (the header's end). Validates lengths so a
+/// malformed wire is refused before the cache is consulted.
+fn scan_tables(bytes: &[u8]) -> Result<usize, &'static str> {
+    let mut pos = 0usize;
+    for _ in 0..2 {
+        let count = read_uvarint(bytes, &mut pos)?;
+        if count > (bytes.len() - pos) as u64 {
+            return Err("table count exceeds the wire");
+        }
+        for _ in 0..count {
+            let length = read_uvarint(bytes, &mut pos)?;
+            if length > (bytes.len() - pos) as u64 {
+                return Err("truncated binary wire");
+            }
+            pos += length as usize;
+        }
+    }
+    let shape_count = read_uvarint(bytes, &mut pos)?;
+    if shape_count > (bytes.len() - pos) as u64 {
+        return Err("shape table count exceeds the wire");
+    }
+    for _ in 0..shape_count {
+        let arity = read_uvarint(bytes, &mut pos)?;
+        if arity > (bytes.len() - pos) as u64 {
+            return Err("shape arity exceeds the wire");
+        }
+        for _ in 0..arity {
+            read_uvarint(bytes, &mut pos)?;
+        }
+    }
+    Ok(pos)
+}
+
+/// Decode the header bytes into a plan: every key and value string
+/// interned through the cross-call string cache (owned references land in
+/// the plan), the shapes flattened. Errors drop the partial plan, which
+/// releases everything created so far.
+fn build_plan(py: Python<'_>, header: &[u8]) -> PyResult<WirePlan> {
+    let mut plan = WirePlan {
+        header: header.to_vec().into_boxed_slice(),
+        keys: Vec::new(),
+        strings: Vec::new(),
+        shapes: Vec::new(),
+        shape_keys: Vec::new(),
+    };
+    let mut pos = 0usize;
+    let map = |message: &'static str| wire_error(py, message);
+    let mut cache = string_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for table in 0..2 {
+        let count = read_uvarint(header, &mut pos).map_err(map)?;
+        if count > (header.len() - pos) as u64 {
+            return Err(wire_error(py, "table count exceeds the wire"));
+        }
+        let count = count as usize;
+        if table == 0 {
+            plan.keys.reserve(count);
+        } else {
+            plan.strings.reserve(count);
+        }
+        for _ in 0..count {
+            let length = read_uvarint(header, &mut pos).map_err(map)?;
+            if length > (header.len() - pos) as u64 {
+                return Err(wire_error(py, "truncated binary wire"));
+            }
+            let length = length as usize;
+            let slice = &header[pos..pos + length];
+            pos += length;
+            let pointer = cache.intern(py, slice)?;
+            if table == 0 {
+                plan.keys.push(pointer);
+            } else {
+                plan.strings.push(pointer);
+            }
+        }
+    }
+    drop(cache);
+    let shape_count = read_uvarint(header, &mut pos).map_err(map)?;
+    if shape_count > (header.len() - pos) as u64 {
+        return Err(wire_error(py, "shape table count exceeds the wire"));
+    }
+    plan.shapes.reserve(shape_count as usize);
+    for _ in 0..shape_count {
+        let arity = read_uvarint(header, &mut pos).map_err(map)?;
+        if arity > (header.len() - pos) as u64 {
+            return Err(wire_error(py, "shape arity exceeds the wire"));
+        }
+        let offset = plan.shape_keys.len();
+        if offset + arity as usize > u32::MAX as usize {
+            return Err(wire_error(py, "shape table too large"));
+        }
+        plan.shape_keys.reserve(arity as usize);
+        for _ in 0..arity {
+            let key_index = read_uvarint(header, &mut pos).map_err(map)?;
+            let key = match plan.keys.get(key_index as usize) {
+                Some(&pointer) => pointer,
+                None => return Err(wire_error(py, "key index out of range")),
+            };
+            plan.shape_keys.push(key);
+        }
+        plan.shapes.push(Shape {
+            offset: offset as u32,
+            arity: arity as u32,
+        });
+    }
+    if pos != header.len() {
+        return Err(wire_error(py, "trailing bytes after the tables"));
+    }
+    Ok(plan)
+}
+
+/// The plan for `header`: a cache hit (same table bytes) reuses the
+/// decoded tables; a miss builds, caches (bounded) and returns it.
+fn lookup_plan(py: Python<'_>, header: &[u8]) -> PyResult<Arc<WirePlan>> {
+    {
+        let guard = plan_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(plan) = guard
+            .plans
+            .iter()
+            .find(|plan| plan.header.as_ref() == header)
+        {
+            return Ok(Arc::clone(plan));
+        }
+    }
+    let plan = Arc::new(build_plan(py, header)?);
+    let mut guard = plan_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if guard.plans.len() >= PLAN_CACHE_ENTRIES {
+        guard.plans.remove(0);
+    }
+    guard.plans.push(Arc::clone(&plan));
+    Ok(plan)
+}
+
+/// The engine's binary shaped-tree wire decoded straight into Python
+/// objects: one pass over the typed value tokens against the cached
+/// tables. Anything malformed raises `ParsanolError`, exactly as the
+/// JSON reader does.
+struct BinaryReader<'a, 'py> {
+    py: Python<'py>,
+    bytes: &'a [u8],
+    pos: usize,
+    none: PyPtr,
+    small: &'static SmallInts,
+    plan: Arc<WirePlan>,
+}
+
+impl<'a, 'py> BinaryReader<'a, 'py> {
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    #[inline]
+    fn byte(&mut self) -> PyResult<u8> {
+        match self.bytes.get(self.pos) {
+            Some(&byte) => {
+                self.pos += 1;
+                Ok(byte)
+            }
+            None => Err(wire_error(self.py, "truncated binary wire")),
+        }
+    }
+
+    #[inline]
+    fn uvarint(&mut self) -> PyResult<u64> {
+        match read_uvarint(self.bytes, &mut self.pos) {
+            Ok(value) => Ok(value),
+            Err(message) => Err(wire_error(self.py, message)),
+        }
+    }
+
+    #[inline]
+    fn index(&mut self, what: &str) -> PyResult<usize> {
+        let value = self.uvarint()?;
+        usize::try_from(value).map_err(|_| wire_error(self.py, &format!("invalid {what} index")))
+    }
+
+    #[inline]
+    fn take(&mut self, length: usize) -> PyResult<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(length)
+            .ok_or_else(|| wire_error(self.py, "truncated binary wire"))?;
+        if end > self.bytes.len() {
+            return Err(wire_error(self.py, "truncated binary wire"));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn value(&mut self, depth: usize) -> PyResult<PyPtr> {
+        if depth > MAX_WIRE_DEPTH {
+            return Err(wire_error(self.py, "nesting too deep"));
+        }
+        let py = self.py;
+        let tag = self.byte()?;
+        match tag {
+            WIRE_NULL => {
+                unsafe { ffi::Py_IncRef(self.none) };
+                Ok(self.none)
+            }
+            WIRE_FALSE => owned_pointer(py, unsafe { ffi::PyBool_FromLong(0) }),
+            WIRE_TRUE => owned_pointer(py, unsafe { ffi::PyBool_FromLong(1) }),
+            WIRE_INT => {
+                let raw = self.uvarint()?;
+                let signed = ((raw >> 1) as i64) ^ -((raw & 1) as i64);
+                if (0..=SMALL_INT_LIMIT as i64).contains(&signed) {
+                    let pointer = self.small.values[signed as usize];
+                    unsafe { ffi::Py_IncRef(pointer) };
+                    return Ok(pointer);
+                }
+                owned_pointer(py, unsafe { ffi::PyLong_FromLongLong(signed) })
+            }
+            WIRE_UINT => {
+                let raw = self.uvarint()?;
+                owned_pointer(py, unsafe { ffi::PyLong_FromUnsignedLongLong(raw) })
+            }
+            WIRE_FLOAT => {
+                let slice = self.take(8)?;
+                let mut word = [0u8; 8];
+                word.copy_from_slice(slice);
+                owned_pointer(py, unsafe {
+                    ffi::PyFloat_FromDouble(f64::from_le_bytes(word))
+                })
+            }
+            WIRE_STRING => {
+                let index = self.index("string")?;
+                match self.plan.strings.get(index) {
+                    Some(&pointer) => {
+                        unsafe { ffi::Py_IncRef(pointer) };
+                        Ok(pointer)
+                    }
+                    None => Err(wire_error(py, "string index out of range")),
+                }
+            }
+            WIRE_ARRAY => self.array(depth),
+            WIRE_OBJECT => self.object(depth),
+            _ => Err(wire_error(py, "unknown value tag")),
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> PyResult<PyPtr> {
+        let py = self.py;
+        let length = self.index("array")?;
+        if length > self.remaining() {
+            return Err(wire_error(py, "array length exceeds the wire"));
+        }
+        let list = owned_pointer(py, unsafe { ffi::PyList_New(length as ffi::Py_ssize_t) })?;
+        for position in 0..length {
+            let value = match self.value(depth + 1) {
+                Ok(value) => value,
+                Err(error) => {
+                    unsafe { ffi::Py_DecRef(list) };
+                    return Err(error);
+                }
+            };
+            // PyList_SetItem steals the reference.
+            unsafe { ffi::PyList_SetItem(list, position as ffi::Py_ssize_t, value) };
+        }
+        Ok(list)
+    }
+
+    fn object(&mut self, depth: usize) -> PyResult<PyPtr> {
+        let py = self.py;
+        let shape_id = self.index("shape")?;
+        let shape = match self.plan.shapes.get(shape_id) {
+            Some(shape) => *shape,
+            None => return Err(wire_error(py, "shape index out of range")),
+        };
+        let dict = owned_pointer(py, unsafe { ffi::PyDict_New() })?;
+        let start = shape.offset as usize;
+        for position in 0..shape.arity as usize {
+            let value = match self.value(depth + 1) {
+                Ok(value) => value,
+                Err(error) => {
+                    unsafe { ffi::Py_DecRef(dict) };
+                    return Err(error);
+                }
+            };
+            let key = self.plan.shape_keys[start + position];
+            let status = unsafe { ffi::PyDict_SetItem(dict, key, value) };
+            unsafe { ffi::Py_DecRef(value) };
+            if status != 0 {
+                let error = PyErr::fetch(py);
+                unsafe { ffi::Py_DecRef(dict) };
+                return Err(error);
+            }
+        }
+        Ok(dict)
+    }
+}
+
+/// Deserialize the engine's binary shaped-tree wire straight into Python
+/// objects.
+fn binary_wire_to_py<'py>(py: Python<'py>, wire: &[u8]) -> PyResult<Bound<'py, PyAny>> {
+    if wire.len() < BINARY_WIRE_MAGIC.len()
+        || &wire[..BINARY_WIRE_MAGIC.len()] != BINARY_WIRE_MAGIC
+    {
+        return Err(wire_error(py, "not a PSW1 wire"));
+    }
+    let body = &wire[BINARY_WIRE_MAGIC.len()..];
+    let value_start = scan_tables(body).map_err(|message| wire_error(py, message))?;
+    let plan = lookup_plan(py, &body[..value_start])?;
+    let small = small_ints(py)?;
+    let none_object: Py<PyAny> = py.None();
+    let mut reader = BinaryReader {
+        py,
+        bytes: &body[value_start..],
+        pos: 0,
+        none: none_object.as_ptr(),
+        small,
+        plan,
+    };
+    let pointer = reader.value(0)?;
+    if reader.pos != reader.bytes.len() {
+        unsafe { ffi::Py_DecRef(pointer) };
+        return Err(wire_error(py, "trailing bytes after the value"));
+    }
+    // SAFETY: a non-null pointer from the ffi constructors is an owned
+    // Python reference; the plan outlives the returned tree's references
+    // (the dicts hold their own references to the key strings).
+    Ok(unsafe { Bound::from_owned_ptr(py, pointer) })
+}
+
+/// Owned engine binary buffer (`parsanol_parg_binary_free` on drop).
+struct EngineBytes {
+    pointer: *mut u8,
+    length: usize,
+}
+
+impl Drop for EngineBytes {
+    fn drop(&mut self) {
+        if !self.pointer.is_null() {
+            unsafe { parsanol_parg_binary_free(self.pointer, self.length) };
+        }
+    }
+}
+
+/// The prepared parse through the engine's binary shaped-tree door
+/// (`parsanol_parg_parse_prepared_binary`, or the one-shot
+/// `parsanol_parg_parse_binary` for a grammar the prepared entry refused):
+/// None on rejection, the shaped tree as Python objects on success.
+fn parse_prepared_binary<'py>(
+    py: Python<'py>,
+    prepared: &Arc<PreparedGrammar>,
+    input_pointer: *const c_char,
+) -> PyResult<Option<Py<PyAny>>> {
+    let engine = prepared.clone();
+    let input_address = input_pointer as usize;
+    let (output_address, length) = py.detach(move || unsafe {
+        let input = input_address as *const c_char;
+        let mut length: usize = 0;
+        let pointer = if engine.handle != 0 {
+            parsanol_parg_parse_prepared_binary(
+                engine.handle as *const c_void,
+                input,
+                &mut length,
+            )
+        } else {
+            let grammar = engine
+                .one_shot
+                .as_ref()
+                .expect("one-shot grammar text")
+                .as_ptr();
+            parsanol_parg_parse_binary(grammar, input, &mut length)
+        };
+        (pointer as usize, length)
+    });
+    if output_address == 0 {
+        return Ok(None);
+    }
+    let owned = EngineBytes {
+        pointer: output_address as *mut u8,
+        length,
+    };
+    let wire = unsafe { std::slice::from_raw_parts(owned.pointer, owned.length) };
+    let value = binary_wire_to_py(py, wire)?;
+    Ok(Some(value.unbind()))
+}
+
+// ---------------------------------------------------------------------------
 // Packed artifacts (format v2): the engine's own packed-artifact handles
 // ---------------------------------------------------------------------------
 
@@ -1147,19 +1764,24 @@ impl PackedArtifact {
         // another thread meanwhile.
         let prepared_address = prepared.0;
         let input_address = input_cstring.as_ptr() as usize;
-        let output_address = py.detach(move || unsafe {
-            parsanol_parg_parse_prepared(
+        let (output_address, length) = py.detach(move || unsafe {
+            let mut length: usize = 0;
+            let pointer = parsanol_parg_parse_prepared_binary(
                 prepared_address as *const c_void,
                 input_address as *const c_char,
-            ) as usize
+                &mut length,
+            );
+            (pointer as usize, length)
         });
         if output_address == 0 {
             return Ok(None);
         }
-        let owned = EngineString(output_address as *mut c_char);
-        // SAFETY: the engine returned an owned NUL-terminated JSON string.
-        let wire = unsafe { CStr::from_ptr(owned.0) }.to_bytes();
-        let value = json_wire_to_py(py, wire)?;
+        let owned = EngineBytes {
+            pointer: output_address as *mut u8,
+            length,
+        };
+        let wire = unsafe { std::slice::from_raw_parts(owned.pointer, owned.length) };
+        let value = binary_wire_to_py(py, wire)?;
         Ok(Some(value.unbind()))
     }
 
@@ -1541,6 +2163,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<MaskSession>()?;
     module.add_class::<PackedArtifact>()?;
     module.add_function(wrap_pyfunction!(parse_shaped, module)?)?;
+    module.add_function(wrap_pyfunction!(parse_shaped_json, module)?)?;
     module.add_function(wrap_pyfunction!(mask_open, module)?)?;
     module.add_function(wrap_pyfunction!(mask_step, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance, module)?)?;
