@@ -14,7 +14,9 @@
 //!   buffer: no ctypes, no per-call argtypes, no intermediate buffer.
 //! * [`VmSession`] — the engine's edit-aware bytecode-VM parse session
 //!   (`parsanol::VmSession`, rs#1155): edits re-parse only the changed
-//!   region and return the shaped tree a fresh parse produces.
+//!   region and return the shaped tree a fresh parse produces, with the
+//!   shape pass (walker-layout re-encode + `NormalizeCache`, rs#1169)
+//!   also incremental over the changed containers.
 //!
 //! All engine calls go through the `parsanol` rlib linked into this
 //! extension. The ctypes cdylib path in `parsanol._ffi` remains the
@@ -51,10 +53,8 @@ use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyString};
 
-use parsanol::portable::{
-    compile_bytecode, to_parslet_compatible, Edit, Grammar, Program,
-};
-use parsanol::{AstArena, AstNode, VmSession as EngineVmSession};
+use parsanol::portable::{compile_bytecode, Edit, Grammar, Program};
+use parsanol::{AstArena, AstNode, NormalizeCache, VmSession as EngineVmSession};
 
 // ---------------------------------------------------------------------------
 // The engine C ABI, linked from the `parsanol` rlib.
@@ -1307,9 +1307,7 @@ fn build_plan(py: Python<'_>, header: &[u8]) -> PyResult<WirePlan> {
     };
     let mut pos = 0usize;
     let map = |message: &'static str| wire_error(py, message);
-    let mut cache = string_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut cache = string_cache().lock_py_attached(py);
     for table in 0..2 {
         let count = read_uvarint(header, &mut pos).map_err(map)?;
         if count > (header.len() - pos) as u64 {
@@ -1376,9 +1374,7 @@ fn build_plan(py: Python<'_>, header: &[u8]) -> PyResult<WirePlan> {
 /// decoded tables; a miss builds, caches (bounded) and returns it.
 fn lookup_plan(py: Python<'_>, header: &[u8]) -> PyResult<Arc<WirePlan>> {
     {
-        let guard = plan_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let guard = plan_cache().lock_py_attached(py);
         if let Some(plan) = guard
             .plans
             .iter()
@@ -1388,9 +1384,7 @@ fn lookup_plan(py: Python<'_>, header: &[u8]) -> PyResult<Arc<WirePlan>> {
         }
     }
     let plan = Arc::new(build_plan(py, header)?);
-    let mut guard = plan_cache()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let mut guard = plan_cache().lock_py_attached(py);
     if guard.plans.len() >= PLAN_CACHE_ENTRIES {
         guard.plans.remove(0);
     }
@@ -2505,6 +2499,18 @@ fn shaped_ast_to_py(
     }
 }
 
+/// Identity of one raw VM-arena container node in the re-encode cache.
+/// Across an edit the engine's session keeps untouched containers at the
+/// same `(pool_index, length)` (memo entries carry them verbatim or
+/// re-key them in place); a raw container whose identity did not change
+/// reuses its re-encoded node in the scratch arena.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ReencodeKey {
+    pool_index: u32,
+    length: u32,
+    is_hash: bool,
+}
+
 /// Re-encode a raw VM derivation into a scratch arena with the walker
 /// parser's hash-key intern layout: `AstArena::store_hash` allocates a
 /// fresh string-pool entry for a key it has not seen (it does not
@@ -2518,43 +2524,62 @@ fn shaped_ast_to_py(
 /// String references (the `:sequence` / `:repetition` / `:maybe` tags)
 /// are interned through `intern_string`, exactly as the walker's parse
 /// does.
+///
+/// `cache` maps each raw container's identity to its re-encoded node in
+/// `target`: an edit re-encodes only the containers whose raw identity
+/// changed (the changed region and its path to the root), answering every
+/// untouched subtree from the cache in one lookup.
 fn reencode_for_shape(
     node: &AstNode,
     source: &AstArena,
     target: &mut AstArena,
-    input: &str,
+    cache: &mut HashMap<ReencodeKey, AstNode>,
 ) -> AstNode {
     match node {
         AstNode::Array { pool_index, length } => {
+            let key = ReencodeKey {
+                pool_index: *pool_index,
+                length: *length,
+                is_hash: false,
+            };
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
             let items: Vec<AstNode> = source
                 .get_array(*pool_index as usize, *length as usize)
                 .iter()
-                .map(|item| reencode_for_shape(item, source, target, input))
+                .map(|item| reencode_for_shape(item, source, target, cache))
                 .collect();
             let (pool_index, length) = target.store_array(&items);
-            AstNode::Array {
-                pool_index,
-                length,
-            }
+            let reencoded = AstNode::Array { pool_index, length };
+            cache.insert(key, reencoded.clone());
+            reencoded
         }
         AstNode::Hash { pool_index, length } => {
+            let key = ReencodeKey {
+                pool_index: *pool_index,
+                length: *length,
+                is_hash: true,
+            };
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
             let pairs = source.get_hash_items(*pool_index as usize, *length as usize);
             let mut rebuilt: Vec<(String, AstNode)> = Vec::with_capacity(pairs.len());
-            for (key, value) in &pairs {
+            for (name, value) in &pairs {
                 rebuilt.push((
-                    key.clone(),
-                    reencode_for_shape(value, source, target, input),
+                    name.clone(),
+                    reencode_for_shape(value, source, target, cache),
                 ));
             }
             let refs: Vec<(&str, AstNode)> = rebuilt
                 .iter()
-                .map(|(key, value)| (key.as_str(), value.clone()))
+                .map(|(name, value)| (name.as_str(), value.clone()))
                 .collect();
             let (pool_index, length) = target.store_hash(&refs);
-            AstNode::Hash {
-                pool_index,
-                length,
-            }
+            let reencoded = AstNode::Hash { pool_index, length };
+            cache.insert(key, reencoded.clone());
+            reencoded
         }
         AstNode::StringRef { pool_index } => {
             target.intern_string(source.get_string(*pool_index as usize))
@@ -2579,21 +2604,39 @@ enum VmParseOutcome {
 
 struct VmSessionInner {
     session: EngineVmSession,
-    /// Scratch arena for the shaped-tree pass: the re-encoded raw tree
-    /// and the Parslet transform's nodes live here and are dropped with
-    /// the Python object build, keeping the session's own arena untouched.
+    /// Persistent scratch arena for the shaped-tree pass: the re-encoded
+    /// raw tree and the normalized output live here. It is append-only
+    /// across edits (so untouched re-encoded containers keep their arena
+    /// identity for the normalize cache) and reset on a cold parse, a
+    /// session compaction, or when it outgrows the live tree.
     shape_arena: AstArena,
+    /// Raw VM-arena container identity -> its re-encoded node in
+    /// `shape_arena` (walker hash-key layout).
+    reencode_cache: HashMap<ReencodeKey, AstNode>,
+    /// The engine's incremental Parslet transform cache (rs#1169): keys
+    /// normalized subtrees by re-encoded container identity, so an edit
+    /// re-normalizes only the changed containers and their path to the
+    /// root.
+    normalize_cache: NormalizeCache,
     /// Wall-clock microseconds of the most recent derivation (engine side
     /// only: excludes the shaped-tree pass).
     last_derive_us: u64,
     /// Wall-clock microseconds of the shaped-tree pass (re-encode +
-    /// Parslet transform).
+    /// incremental normalize).
     last_shape_us: u64,
     /// Wall-clock microseconds of the Python object build.
     last_build_us: u64,
 }
 
 impl VmSessionInner {
+    /// Drop the incremental shape state (cold re-encode + normalize on
+    /// the next pass).
+    fn reset_shape_state(&mut self) {
+        self.shape_arena.reset_with_options(true);
+        self.reencode_cache.clear();
+        self.normalize_cache.clear();
+    }
+
     /// One derivation and the Parslet shaping pass, run detached from the
     /// interpreter (the caller holds the session lock).
     fn parse_detached(&mut self, text: &str, edit: Option<Edit>) -> VmParseOutcome {
@@ -2605,22 +2648,66 @@ impl VmSessionInner {
         self.last_derive_us = started.elapsed().as_micros() as u64;
         let result = match parsed {
             Ok(result) => result,
-            Err(error) => return VmParseOutcome::Rejected(format!("parse failed: {error}")),
+            Err(error) => {
+                // A rejected input leaves no tree; drop the incremental
+                // shape state so the next successful call starts clean.
+                self.reset_shape_state();
+                return VmParseOutcome::Rejected(format!("parse failed: {error}"));
+            }
         };
         // The same shaping pipeline a fresh parse applies
         // (`parsanol_parg_parse_prepared`), over a re-encode of the VM
         // derivation whose hash-key layout matches the walker's (see
-        // `reencode_for_shape`).
+        // `reencode_for_shape`), then the engine's incremental Parslet
+        // transform (`NormalizeCache`, rs#1169): an edit re-encodes and
+        // re-normalizes only the containers whose raw identity changed —
+        // the changed region and its path to the root — while untouched
+        // subtrees come from the caches in one lookup.
         let shape_started = Instant::now();
-        self.shape_arena.reset_with_options(true);
+        let stats = self.session.last_stats();
+        let incremental = edit.is_some() && !stats.cold && !stats.compacted;
+        if incremental {
+            let edit = edit.expect("incremental implies an edit");
+            let delta = edit.new_length as i64 - edit.old_length as i64;
+            if delta != 0 {
+                let old_end = (edit.offset + edit.old_length) as u32;
+                // The same span shift the engine applied to its own arena
+                // (`VmSession::parse_with_edit`): pooled InputRef leaves at
+                // or after the old edit end move by delta, so cached
+                // re-encoded and normalized subtrees stay in the new
+                // input's coordinates.
+                self.shape_arena.shift_input_refs(old_end, delta);
+            }
+            // Bound the append-only scratch arena: each edit appends the
+            // changed containers and their normalized nodes; when the
+            // pools outgrow the session's live arena by this factor, take
+            // a fresh re-encode + normalize for this call.
+            let scratch = self.shape_arena.pool_lens();
+            let live = self.session.arena().pool_lens();
+            let scratch_entries = scratch.0.saturating_add(scratch.1);
+            let live_entries = live.0.saturating_add(live.1);
+            if scratch_entries
+                > live_entries
+                    .saturating_mul(4)
+                    .saturating_add(1 << 16)
+            {
+                self.reset_shape_state();
+            }
+        } else {
+            self.reset_shape_state();
+        }
+        // `NormalizeCache` keeps its entries when the arena's stored input
+        // equals the input passed (here, the new text).
         self.shape_arena.set_input(text.to_string());
         let raw = reencode_for_shape(
             &result.value,
             self.session.arena(),
             &mut self.shape_arena,
-            text,
+            &mut self.reencode_cache,
         );
-        let shaped = to_parslet_compatible(&raw, &mut self.shape_arena, text);
+        let shaped = self
+            .normalize_cache
+            .normalize(&raw, &mut self.shape_arena, text);
         self.last_shape_us = shape_started.elapsed().as_micros() as u64;
         VmParseOutcome::Ready {
             root: shaped,
@@ -2633,7 +2720,12 @@ impl VmSessionInner {
 /// engine's [`VmSession`](parsanol::VmSession) carries: the rule-call memo
 /// and arena persist across [`parse_with_edit`](Self::parse_with_edit)
 /// calls, so an edit re-parses only the changed region and returns the
-/// tree a fresh parse produces (wire-identical Python objects).
+/// tree a fresh parse produces (wire-identical Python objects). The
+/// shaped-tree pass is incremental as well: the binding re-encodes the
+/// raw derivation (walker hash-key layout) and runs the engine's
+/// `NormalizeCache` (rs#1169) over a persistent scratch arena, so only
+/// the containers whose raw identity changed are re-encoded and
+/// re-normalized.
 ///
 /// One session is stateful and serializes concurrent calls on its lock
 /// (the derivation runs released from the interpreter); separate sessions
@@ -2727,6 +2819,8 @@ impl VmSession {
             inner: Mutex::new(Some(VmSessionInner {
                 session: EngineVmSession::new(program),
                 shape_arena: AstArena::new(),
+                reencode_cache: HashMap::new(),
+                normalize_cache: NormalizeCache::new(),
                 last_derive_us: 0,
                 last_shape_us: 0,
                 last_build_us: 0,
@@ -2783,9 +2877,12 @@ impl VmSession {
     /// `dropped`, `cold`, `compacted`, `memo_len`, `input_len`, `has_tree`,
     /// `compactions`, plus `last_derive_us` (wall-clock microseconds of
     /// the last engine derivation), `last_shape_us` (wall-clock
-    /// microseconds of the shaped-tree pass: re-encode + Parslet
-    /// transform) and `last_build_us` (wall-clock microseconds of the
-    /// Python object build).
+    /// microseconds of the shaped-tree pass: incremental re-encode +
+    /// incremental Parslet transform), `last_build_us` (wall-clock
+    /// microseconds of the Python object build), and the latest shape-pass
+    /// cache counters `normalize_hits` / `normalize_misses` (re-encoded
+    /// containers answered from the engine's `NormalizeCache` vs
+    /// re-normalized).
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (
             stats,
@@ -2796,11 +2893,14 @@ impl VmSession {
             last_derive_us,
             last_shape_us,
             last_build_us,
+            normalize_hits,
+            normalize_misses,
         ) = {
             let guard = self.inner.lock_py_attached(py);
             let Some(inner) = guard.as_ref() else {
                 return Err(raise_parsanol(py, "VmSession is closed".into()));
             };
+            let normalize = inner.normalize_cache.stats();
             (
                 inner.session.last_stats(),
                 inner.session.memo_len(),
@@ -2810,6 +2910,8 @@ impl VmSession {
                 inner.last_derive_us,
                 inner.last_shape_us,
                 inner.last_build_us,
+                normalize.hits,
+                normalize.misses,
             )
         };
         let dict = PyDict::new(py);
@@ -2829,6 +2931,8 @@ impl VmSession {
         dict.set_item("last_derive_us", last_derive_us)?;
         dict.set_item("last_shape_us", last_shape_us)?;
         dict.set_item("last_build_us", last_build_us)?;
+        dict.set_item("normalize_hits", normalize_hits)?;
+        dict.set_item("normalize_misses", normalize_misses)?;
         Ok(dict)
     }
 

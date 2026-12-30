@@ -8,10 +8,11 @@ and every tree is checked against a fresh parse of the edited text.
 
 The numbers are the Python call wall time and the session's own phase
 counters (`stats()`): `last_derive_us` (engine derivation),
-`last_shape_us` (re-encode for the walker's key layout + Parslet
-transform) and `last_build_us` (Python object build). The engine does not
-carry the rs#1169 incremental-normalize cache yet (engine 1.8.38+), so
-the shape pass is O(n) per call — the derivation is the incremental part.
+`last_shape_us` (incremental re-encode for the walker's key layout + the
+engine's incremental Parslet transform through `NormalizeCache`, rs#1169)
+and `last_build_us` (Python object build). The shape pass re-encodes and
+re-normalizes only the containers whose raw identity changed; untouched
+subtrees come from the caches (`normalize_hits` / `normalize_misses`).
 
 Usage:
   python benchmarks/pyo3_vmsession_bench.py <grammar.json> <document.exp> [--rounds 3]
@@ -69,15 +70,20 @@ def main() -> int:
     print(f"cold parse: call {cold_wall * 1e3:.0f} ms = "
           f"derive {cold['last_derive_us'] / 1e3:.0f} ms + "
           f"shape {cold['last_shape_us'] / 1e3:.0f} ms + "
-          f"build {cold['last_build_us'] / 1e3:.0f} ms | entries {cold['entries']}")
+          f"build {cold['last_build_us'] / 1e3:.0f} ms | entries {cold['entries']} | "
+          f"normalize {cold['normalize_hits']} hits / {cold['normalize_misses']} misses")
     probe.close()
 
     edit_totals = []
     edit_derive = []
     edit_shape = []
     edit_build = []
+    edit_norm_hits = []
+    edit_norm_misses = []
     fresh_totals = []
     fresh_derive = []
+    fresh_shape = []
+    fresh_build = []
     ratios = []
     for _ in range(args.rounds):
         session = VmSession(grammar)
@@ -99,16 +105,24 @@ def main() -> int:
         edit_derive.append(stats["last_derive_us"] / 1e3)
         edit_shape.append(stats["last_shape_us"] / 1e3)
         edit_build.append(stats["last_build_us"] / 1e3)
+        edit_norm_hits.append(stats["normalize_hits"])
+        edit_norm_misses.append(stats["normalize_misses"])
         fresh_totals.append(fresh_wall)
         fresh_derive.append(fresh_stats["last_derive_us"] / 1e3)
+        fresh_shape.append(fresh_stats["last_shape_us"] / 1e3)
+        fresh_build.append(fresh_stats["last_build_us"] / 1e3)
         ratios.append(fresh_wall / edit_wall)
     print(f"edit ({args.rounds} interleaved rounds, medians): "
           f"call {statistics.median(edit_totals) * 1e3:.0f} ms = "
           f"derive {statistics.median(edit_derive):.2f} ms + "
-          f"shape {statistics.median(edit_shape):.0f} ms + "
-          f"build {statistics.median(edit_build):.0f} ms")
+          f"shape {statistics.median(edit_shape):.1f} ms + "
+          f"build {statistics.median(edit_build):.0f} ms | "
+          f"normalize {statistics.median(edit_norm_hits):.0f} hits / "
+          f"{statistics.median(edit_norm_misses):.0f} misses")
     print(f"fresh VmSession parse: call {statistics.median(fresh_totals) * 1e3:.0f} ms = "
-          f"derive {statistics.median(fresh_derive):.0f} ms + shape + build")
+          f"derive {statistics.median(fresh_derive):.0f} ms + "
+          f"shape {statistics.median(fresh_shape):.0f} ms + "
+          f"build {statistics.median(fresh_build):.0f} ms")
     print(f"edit vs fresh VM parse: derivation {statistics.median(fresh_derive) / statistics.median(edit_derive):.0f}x, "
           f"end-to-end {statistics.median(ratios):.2f}x")
 
@@ -132,7 +146,9 @@ def main() -> int:
         current = text
     print(f"{args.edits}-edit sequence on one session: parity identical every step; "
           f"edit call median {statistics.median(step_ms):.0f} ms "
-          f"(derive {stats['last_derive_us'] / 1e3:.2f} ms last), "
+          f"(derive {stats['last_derive_us'] / 1e3:.2f} ms last, "
+          f"shape {stats['last_shape_us'] / 1e3:.1f} ms last, "
+          f"normalize {stats['normalize_hits']} hits / {stats['normalize_misses']} misses last), "
           f"entries {stats['entries']}, compactions {session.compactions}")
     session.close()
 

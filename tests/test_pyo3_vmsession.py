@@ -107,10 +107,44 @@ def test_edits_reuse_the_memo_and_match_a_fresh_parse() -> None:
         assert stats["hits"] > 0 and stats["stores"] > 0, stats
         assert stats["kept_prefix"] + stats["shifted_suffix"] > 0, stats
         assert stats["memo_len"] == stats["entries"] > 0, stats
+        assert stats["normalize_hits"] > 0 and stats["normalize_misses"] > 0, stats
         assert stats["has_tree"] is True and stats["input_len"] == len(current.encode("utf-8"))
         assert session.input_len == len(current.encode("utf-8"))
         assert session.memo_len == stats["entries"]
         assert session.compactions == stats["compactions"]
+    session.close()
+
+
+def test_multibyte_edits_shift_slice_offsets_like_a_fresh_parse() -> None:
+    """Edits whose prefix contains multi-byte UTF-8 characters shift the
+    cached re-encoded/normalized slices by their byte delta; every tree
+    (offset/length/line/column included) equals the fresh parse."""
+    require_session()
+    artifact = json_artifact()
+    session = VmSession(artifact, ENTRY)
+    current = '{"a": "héllo", "b": "wörld", "c": [1, 2]}'
+    assert session.parse(current) == artifact.parse(current, ENTRY)
+    edits = [
+        ("wörld", "wörld wïde"),
+        ('"héllo"', '"h"'),
+        ('"c": [1, 2]', '"c": [], "d": "é"'),
+        ("ï", "i"),
+    ]
+    for find, replacement in edits:
+        offset = len(current[: current.index(find)].encode("utf-8"))
+        edited = current[: current.index(find)] + replacement + current[current.index(find) + len(find):]
+        tree = session.parse_with_edit(
+            edited,
+            offset,
+            len(find.encode("utf-8")),
+            len(replacement.encode("utf-8")),
+        )
+        assert tree == artifact.parse(edited, ENTRY), (find, replacement)
+        stats = session.stats()
+        assert stats["cold"] is False, (find, replacement)
+        assert stats["normalize_hits"] > 0, (find, replacement)
+        assert stats["input_len"] == len(edited.encode("utf-8")), stats
+        current = edited
     session.close()
 
 

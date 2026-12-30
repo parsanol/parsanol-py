@@ -13,6 +13,14 @@ released from the interpreter, so separate sessions (one per thread) run
 in parallel under free-threaded CPython; concurrent calls on one session
 serialize on its lock.
 
+The shaped-tree pass is incremental too: the engine keeps the parse memo
+and arena across calls, and the binding re-encodes and re-normalizes only
+the containers whose raw arena identity changed (the engine's
+``NormalizeCache``, rs#1169), so an edit's shape cost follows the changed
+region rather than the document size (``stats()["normalize_hits"]`` /
+``["normalize_misses"]`` report the cache hits and misses of the last
+call).
+
 Programs outside the engine's reusable class (lookbehind, word
 boundaries, LR-table runs, host callbacks) still open a session: the
 engine cold-parses each edit for those (``stats()["cold"]`` after the
@@ -88,9 +96,11 @@ class VmSession:
         memo and reuse counters (``hits``, ``misses``, ``stores``,
         ``entries``, ``kept_prefix``, ``shifted_suffix``, ``dropped``,
         ``cold``, ``compacted``, ``compactions``), ``memo_len``,
-        ``input_len``, ``has_tree``, and the phase timings in microseconds
-        (``last_derive_us`` engine derivation, ``last_shape_us`` re-encode
-        + Parslet transform, ``last_build_us`` Python object build)."""
+        ``input_len``, ``has_tree``, the phase timings in microseconds
+        (``last_derive_us`` engine derivation, ``last_shape_us``
+        incremental re-encode + Parslet transform, ``last_build_us``
+        Python object build) and the shape cache counters
+        ``normalize_hits`` / ``normalize_misses``."""
         return self._session.stats()
 
     def close(self) -> None:
