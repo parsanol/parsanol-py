@@ -14,6 +14,18 @@ import os
 
 from ._json_lite import dumps, loads
 
+# The compiled binding (parsanol-py#177): a PyO3 extension linked against
+# the pinned engine. Absent on a pure-Python install (sdist / unsupported
+# platform), where the ctypes path below runs unchanged.
+try:
+    from . import _native
+except (ImportError, OSError):  # pragma: no cover - the ctypes fallback
+    _native = None
+
+# A mask handle: the compiled binding's session object (MaskSession), or
+# the cdylib's opaque pointer integer on the ctypes path.
+MaskHandle = object
+
 # Locks come from the builtin `_thread` module (already in the interpreter
 # at startup); importing `threading` costs ~0.5 ms of CPU on a cold load
 # leg. A non-CPython implementation without `_thread` falls back to it.
@@ -289,13 +301,13 @@ class NativeContext:
         return mask_available(context=self)
 
     def mask_open(self, artifact_json: str, entry: str | None = None,
-                  vocab: list[tuple[int, str]] | None = None) -> int:
+                  vocab: list[tuple[int, str]] | None = None) -> MaskHandle:
         return mask_open(artifact_json, entry, vocab, context=self)
 
-    def mask_step(self, handle: int, prefix: str) -> bytes:
+    def mask_step(self, handle: MaskHandle, prefix: str) -> bytes:
         return mask_step(handle, prefix, context=self)
 
-    def mask_free(self, handle: int) -> None:
+    def mask_free(self, handle: MaskHandle) -> None:
         mask_free(handle, context=self)
 
     def parse_and_bind(self, envelope_json: str, entry: str | None, input_text: str) -> dict:
@@ -456,9 +468,63 @@ def _loaded_lib(context: NativeContext | None) -> ctypes.CDLL:
     return context._lib or context.load()
 
 
+_NATIVE_ENGINE_VERSION: str | None = None
+
+
+def _native_engine_version() -> str:
+    global _NATIVE_ENGINE_VERSION
+    if _NATIVE_ENGINE_VERSION is None:
+        try:
+            _NATIVE_ENGINE_VERSION = _native.engine_version()
+        except Exception:  # pragma: no cover - a broken extension stays off
+            _NATIVE_ENGINE_VERSION = ""
+    return _NATIVE_ENGINE_VERSION
+
+
+def _native_eligible(context: "NativeContext | None", version: str | None) -> bool:
+    """Whether the compiled binding serves this call.
+
+    The extension links the engine at the pinned commit: it serves the
+    default context (no explicit library path) while the library loaded
+    there reports the same engine version. An explicit `NativeContext`
+    with its own library, or a library of another version (an older
+    `PARSANOL_CDYLIB`), keeps the ctypes path.
+    """
+    if _native is None or not version:
+        return False
+    if context is not None:
+        if not isinstance(context, NativeContext) or context.library_path is not None:
+            return False
+    return version == _native_engine_version()
+
+
+def _native_ready(context: "NativeContext | None" = None) -> bool:
+    """Whether the compiled binding serves `context` (None = the default
+    engine): the library there is loaded and reports the linked engine's
+    version."""
+    _loaded_lib(context)
+    version = _version if context is None else context._version
+    return _native_eligible(context, version)
+
+
 def parse_shaped(grammar_json: str, input_text: str, *, context: NativeContext | None = None) -> dict | list | str | None:
     """Shaped (parsanol-shape) tree as Python objects; None on rejection."""
+    if context is None and _native is not None:
+        if _version is None:
+            load()
+        if _version == _native_engine_version() and type(grammar_json) is str and type(input_text) is str:
+            try:
+                return _native.parse_shaped(grammar_json, input_text)
+            except _native.NativeError as error:
+                raise ParsanolError(str(error)) from None
     lib = _loaded_lib(context)
+    version = _version if context is None else context._version
+    if (isinstance(grammar_json, str) and isinstance(input_text, str)
+            and _native_eligible(context, version)):
+        try:
+            return _native.parse_shaped(grammar_json, input_text)
+        except _native.NativeError as error:
+            raise ParsanolError(str(error)) from None
     handle = _prepared_grammar(grammar_json, lib, context=context)
     if handle is not None:
         return parse_shaped_prepared(handle, input_text, context=context)
@@ -833,9 +899,37 @@ def mask_available(*, context: NativeContext | None = None) -> bool:
     return hasattr(lib, "parsanol_mask_open")
 
 
+def _vocab_wire_text(vocab: list[tuple[int, str]] | None) -> str | None:
+    """Validate a (token id, text) vocabulary and encode the engine wire."""
+    if vocab is None:
+        return None
+    if not vocab:
+        raise ValueError("vocab must be a non-empty list of (id, text) pairs")
+    seen: set[int] = set()
+    for token_id, _text in vocab:
+        if not isinstance(token_id, int) or isinstance(token_id, bool):
+            raise TypeError("vocab ids must be ints")
+        if token_id in seen:
+            raise ValueError(f"duplicate token id {token_id} in vocab")
+        seen.add(token_id)
+    return dumps(
+        [{"id": token_id, "text": text} for token_id, text in vocab],
+        ensure_ascii=False,
+    )
+
+
+def _vocab_wire_len(vocab: list[tuple[int, str]]) -> int:
+    """The mask wire's byte length for a validated vocabulary: the engine
+    sizes one u32 word per 32 token ids up to the largest id (the same
+    `vocab_size.div_ceil(32)` the oracle builds). Passed to the compiled
+    binding so a step writes straight into its `bytes` result."""
+    largest = max(token_id for token_id, _ in vocab)
+    return ((largest + 1 + 31) // 32) * 4
+
+
 def mask_open(artifact_json: str, entry: str | None = None,
               vocab: list[tuple[int, str]] | None = None,
-              *, context: NativeContext | None = None) -> int:
+              *, context: NativeContext | None = None) -> MaskHandle:
     """Open a constrained-decoding mask handle over a checksum-verified
     artifact entry and a tokenizer vocabulary (rs#530). `entry` may be
     None for the artifact's default entry; `vocab` is a list of
@@ -843,28 +937,26 @@ def mask_open(artifact_json: str, entry: str | None = None,
     vocabulary from the artifact's terminals (ids 1..n). Returns an
     opaque handle (free with mask_free); raises ParsanolError naming the
     failure (bad checksum, unknown entry, bad vocabulary).
+
+    With the compiled binding loaded the handle is a native session
+    object (steps run in-process, no ctypes round trip); otherwise it is
+    the cdylib's opaque pointer integer.
     """
     lib = context.load() if context is not None else load()
     if not hasattr(lib, "parsanol_mask_open"):
         raise ParsanolError(
             "the loaded libparsanol lacks parsanol_mask_open (rs#530 mask ABI)"
         )
-    if vocab is not None:
-        if not vocab:
-            raise ValueError("vocab must be a non-empty list of (id, text) pairs")
-        seen: set[int] = set()
-        for token_id, _text in vocab:
-            if not isinstance(token_id, int) or isinstance(token_id, bool):
-                raise TypeError("vocab ids must be ints")
-            if token_id in seen:
-                raise ValueError(f"duplicate token id {token_id} in vocab")
-            seen.add(token_id)
-        vocab_wire = dumps(
-            [{"id": token_id, "text": text} for token_id, text in vocab],
-            ensure_ascii=False,
-        ).encode("utf-8")
-    else:
-        vocab_wire = None
+    version = context._version if context is not None else _version
+    vocab_wire = _vocab_wire_text(vocab)
+    if _native_eligible(context, version):
+        wire_len = _vocab_wire_len(vocab) if vocab is not None else None
+        try:
+            return _native.mask_open(artifact_json, entry, vocab_wire, wire_len)
+        except _native.NativeError as error:
+            raise ParsanolError(str(error)) from None
+    if vocab_wire is not None:
+        vocab_wire = vocab_wire.encode("utf-8")
     open_fn = lib.parsanol_mask_open
     open_fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
     open_fn.restype = ctypes.c_void_p
@@ -878,7 +970,7 @@ def mask_open(artifact_json: str, entry: str | None = None,
     return handle
 
 
-def mask_step(handle: int, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
+def mask_step(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
     """The next-step token bitmask at `prefix` (the consumed text so
     far), in the llguidance wire format: bit i of word i/32 (packed
     little-endian u32 words) = token i allowed. The bytes legitimately
@@ -886,6 +978,11 @@ def mask_step(handle: int, prefix: str | bytes, *, context: NativeContext | None
     stopping at a NUL. The buffer is freed engine-side before returning.
     `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
     """
+    if _native is not None and type(handle) is _native.MaskSession:
+        try:
+            return handle.step(prefix)
+        except _native.NativeError as error:
+            raise ParsanolError(str(error)) from None
     if context is None:
         lib = _lib or load()
     else:
@@ -1019,9 +1116,12 @@ def _mask_stepper_allocating(lib: ctypes.CDLL, handle: int,
     return run
 
 
-def mask_free(handle: int, *, context: NativeContext | None = None) -> None:
+def mask_free(handle: MaskHandle, *, context: NativeContext | None = None) -> None:
     """Release a mask handle from mask_open. A freed handle must never
     be stepped again."""
+    if _native is not None and type(handle) is _native.MaskSession:
+        handle.close()
+        return
     lib = context.load() if context is not None else load()
     free = _typed_fn(lib, "parsanol_mask_free", [ctypes.c_void_p], None)
     if free is None:

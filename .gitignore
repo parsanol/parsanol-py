@@ -4,3 +4,7 @@ __pycache__/
 .pytest_cache/
 src/parsanol/lib/
 benchmarks/_parsefast*.so
+tmp/
+ext/parsanol_native/target/
+src/parsanol/_native*.so
+src/parsanol/_native*.pyd

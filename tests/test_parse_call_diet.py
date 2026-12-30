@@ -23,6 +23,21 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 JSON_FIXTURE = FIXTURES / "constrain_json.json"
 ENTRY = "main"
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _ctypes_binding():
+    """This module pins the ctypes binding's own diet (the shipped
+    fallback): drive it with the compiled binding disabled. Module-scoped
+    so it is active before the module-scoped fixtures below open their
+    handles. The compiled path's parity with it is pinned in
+    test_pyo3_binding.py."""
+    saved = _ffi._native
+    _ffi._native = None
+    try:
+        yield
+    finally:
+        _ffi._native = saved
+
 ACCEPTED = (
     '{"key": 1, "value": [10, 20, 30], "alpha": {"id": 7, "deep": [true, null]}}',
     "[]",

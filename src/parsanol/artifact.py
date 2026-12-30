@@ -172,6 +172,10 @@ class PargArtifact:
         self._packed_handle = packed_handle
         self._packed_entries: dict[str, int] = {}
         self._packed_source: bytes | None = None
+        # The compiled binding's own handle over this packed artifact's
+        # bytes, built lazily on the first parse (parsanol-py#177).
+        self._native_view = None
+        self._native_unavailable = False
         self._bind_handle: int | None = None
         self._bind_entries: dict[str, int] = {}
         self._bind_handle_unavailable: bool = False
@@ -309,6 +313,7 @@ class PargArtifact:
         handle, self._packed_handle = self._packed_handle, None
         bind_handle, self._bind_handle = self._bind_handle, None
         entries, self._packed_entries = self._packed_entries, {}
+        self._native_view = None
         native = self._native
         if handle is not None:
             for prepared in entries.values():
@@ -338,6 +343,35 @@ class PargArtifact:
             self._whole = loads(text)
             self._text = text
         return self._text
+
+    def _packed_native_view(self):
+        """The compiled binding's handle over this packed artifact's bytes
+        (`_ffi._native.PackedArtifact`: the engine's own packed load +
+        entry prepare), built lazily on the first parse; None for a JSON artifact
+        (its grammar wire routes through `_ffi.parse_shaped`), when the
+        extension is absent, not serving this artifact's engine, or when
+        the engine refuses the bytes -- the ctypes path then runs."""
+        if not self.is_packed:
+            return None
+        self._require_open()
+        if _ffi._native is None or self._native_unavailable:
+            return None
+        if self._native_view is not None:
+            return self._native_view
+        if self._native is _ffi:
+            ready = _ffi._native_ready(None)
+        elif isinstance(self._native, _ffi.NativeContext):
+            ready = _ffi._native_ready(self._native)
+        else:
+            ready = False
+        if not ready or self._packed_source is None:
+            return None
+        try:
+            self._native_view = _ffi._native.PackedArtifact.from_bytes(self._packed_source)
+        except _ffi.ParsanolError:
+            self._native_unavailable = True
+            return None
+        return self._native_view
 
     def _prepared_entry(self, entry: str | None) -> int:
         """A packed artifact's entry as a prepared-grammar handle: the
@@ -408,6 +442,14 @@ class PargArtifact:
     def parse(self, input_text: str, entry: str | None = None):
         """Shaped tree (Python objects) or raises ParseFailed."""
         if self.is_packed:
+            view = self._packed_native_view()
+            if view is not None and type(input_text) is str:
+                name, _ = self._entry(entry)
+                shaped = view.parse_shape(name, input_text)
+                if shaped is not None:
+                    return shaped
+                raise ParseFailed(self._native.failure_wire_prepared(
+                    self._prepared_entry(entry), input_text))
             handle = self._prepared_entry(entry)
             shaped = self._native.parse_shaped_prepared(handle, input_text)
             if shaped is None:

@@ -142,38 +142,42 @@ artifact = PargArtifact.from_path("demo.artifact.pargc")   # or .json
 The format, the C ABI and the measurement:
 [parsanol-rs: docs/PACKED-ARTIFACTS.md](https://github.com/parsanol/parsanol-rs/blob/main/docs/PACKED-ARTIFACTS.md).
 
-### The parse call's cost (measured 2026-12-27)
+### The parse call's cost (measured 2026-12-30)
 
 `artifact.parse(text, entry)` returns the engine's shaped tree as Python
-objects, and the call has two halves:
+objects through the compiled PyO3 binding (`parsanol._native`, abi3-py39,
+linked against the pinned engine; the ctypes binding stays the fallback
+for an sdist, another engine version, or an explicit library pin). The
+call has two halves:
 
 - **the engine** — the C ABI call (the prepared-grammar handle, called on
-  the engine's per-thread parser worker): ~12 µs of calling-thread CPU at
-  1 KB, plus the worker's own parse;
-- **the Python side** — reading the shaped-tree JSON the ABI returns and
-  flattening it into Python objects with the C JSON scanner
-  (`_json_lite.loads`): **~21 µs for a 1 KB input** (3.5 KB wire, ~50 %
-  of the call) and **~9.2 ms for a 100 KB input** (1.06 MB wire, ~92 % of
-  the call).
+  the engine's per-thread parser worker): **~4 µs** of calling-thread CPU
+  at 1 KB (3.6 µs for the handoff alone, ~2.9 µs of it the engine's own
+  1 KB parse work) and **~144 µs** at 100 KB, plus the worker's own parse;
+- **the compiled binding** — the shaped-tree JSON wire decoded straight
+  into Python objects in Rust (no Python `json` decode, no intermediate
+  DOM): **~14 µs of the 18 µs call at 1 KB** (3.5 KB wire; the
+  object-construction floor is `pickle.loads` of the same tree at
+  ~8.3 µs) and **~5.9 ms of the 6.05 ms call at 100 KB** (1.06 MB wire;
+  the floor is ~4.3 ms).
 
-The binding's bookkeeping is ~1 µs: one parser per handle (the typed
-`parsanol_parg_parse_prepared`, the handle cell and the free are built
-once), so a call is one ctypes call plus the wire's read, decode, free
-and flatten. The flattening is the wall: a pure-Python decoder over the
-engine's flat-u64 wire is 4–6× slower than the C scanner, and a compiled
-binding over the existing JSON-text ABI saves only the ~3 µs ctypes
-handoff — getting the Python side under 15 µs needs a compiled extension
-plus a binary shaped-tree wire from the engine. Measurements, floors and
-the decomposition:
+`artifact.parse` at 1 KB: **18.4 µs** min (23.6 µs med under load 49) vs
+30.0 µs for the ctypes baseline — Python-side overhead 14.4 µs ≤ 15 µs;
+at 100 KB **6.05 ms** vs 9.52 ms (1.6×). The mask cell (`mask_step`, the
+official constrained-decoding bench cell) is **1.58 / 2.25 µs per token**
+at 32k / 128k vocabulary on the compiled binding (ctypes baseline 2.75 /
+5.46 µs/token). Measurements, host load and the decomposition:
+[benchmarks/receipts/2026-12-30-pyo3-binding.md](benchmarks/receipts/2026-12-30-pyo3-binding.md).
+
+Before the compiled binding, the flatten was the wall: on the published
+1.8.34.0 wheel the ctypes path's flatten (`_json_lite.loads`) was ~21 µs
+at 1 KB and ~9.3 ms at 100 KB, and no pure-Python decode variant beat it
+(a tuned container layer is within noise, a pure-Python parser is 14×
+slower, and the cyclic GC's ~1.4 ms at 100 KB is a process-global side
+effect a library cannot take) —
+[benchmarks/receipts/2026-12-30-parse-call-floor-1.8.34.md](benchmarks/receipts/2026-12-30-parse-call-floor-1.8.34.md)
+and
 [benchmarks/receipts/2026-12-27-parse-call-diet.md](benchmarks/receipts/2026-12-27-parse-call-diet.md).
-
-Re-verified on the published 1.8.34.0 wheel (2026-12-30; the 1.8.35.0
-parse path is identical): the flatten is ~21 µs at 1 KB and ~9.3 ms at
-100 KB, and no pure-Python decode variant beats `_json_lite` — a tuned
-container layer is within noise (paired median −0.03 µs), a pure-Python
-parser is 14× slower, and the cyclic GC's ~1.4 ms at 100 KB is a
-process-global side effect a library cannot take.
-[benchmarks/receipts/2026-12-30-parse-call-floor-1.8.34.md](benchmarks/receipts/2026-12-30-parse-call-floor-1.8.34.md).
 
 ## Releases
 

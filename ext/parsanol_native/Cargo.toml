@@ -1,0 +1,33 @@
+# The compiled Python binding for parsanol-python (parsanol-py#177): a
+# PyO3 extension module (abi3-py39) linked against the pinned engine's
+# rlib. Built by scripts/vendor_engine.sh alongside the engine cdylib and
+# staged into src/parsanol/_native.abi3.{so,pyd}; the pure-Python ctypes
+# binding stays the fallback.
+#
+# `parsanol` is a path dependency into the engine tree vendor_engine.sh
+# fetched from parsanol-rs-version.txt (tmp/engine, the same tree the
+# cdylib is built from).
+[package]
+name = "parsanol-native"
+version = "1.8.35"
+edition = "2021"
+rust-version = "1.86"
+publish = false
+description = "Compiled PyO3 binding for parsanol-python (abi3-py39)"
+
+[lib]
+name = "parsanol_native"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[build-dependencies]
+pyo3-build-config = "0.30.1"
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"] }
+parsanol = { path = "../../tmp/engine/parsanol" }
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16

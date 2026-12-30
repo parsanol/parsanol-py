@@ -31,6 +31,21 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 JSON = FIXTURES / "constrain_json.json"
 ENTRY = "main"
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _ctypes_binding():
+    """This module pins the ctypes binding's own diet (the shipped
+    fallback): drive it with the compiled binding disabled. Module-scoped
+    so it is active before the module-scoped fixtures below open their
+    handles. The compiled path's parity with it is pinned in
+    test_pyo3_binding.py."""
+    saved = _ffi._native
+    _ffi._native = None
+    try:
+        yield
+    finally:
+        _ffi._native = saved
+
 # The official constrained-decoding bench's trajectory and vocabulary
 # shape (rs#733): 256 single-char head tokens plus distinct json-inert
 # fillers, at the receipt's two vocabulary sizes — the 32k wire is 4 KiB
