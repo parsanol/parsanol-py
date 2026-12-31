@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -721,3 +722,101 @@ def test_the_direct_vocab_list_matches_the_wire_path_on_awkward_inputs(
             with pytest.raises(ParsanolError) as fallback_error:
                 mask_open(artifact, ENTRY, bad)
         assert str(compiled_error.value) == str(fallback_error.value)
+
+def test_unchanged_mask_steps_reuse_the_cached_wire_bytes(monkeypatch) -> None:
+    """rs#1207: a step whose mask repeats the previous step's returns the
+    same immutable bytes object (no wire allocation or zero-fill); a
+    changed step returns a fresh wire equal to the ctypes path's, and the
+    session releases its reference to the superseded wire (nothing left
+    to a deferred-decref pool by the fastcall path)."""
+    require_native()
+    require_mask()
+    native = _ffi._native
+    artifact = JSON_FIXTURE.read_text(encoding="utf-8")
+    vocab = bench_vocab(2048)
+    prefixes = walk_prefixes()
+    with monkeypatch.context() as patch:
+        patch.setattr(_ffi, "_native", None)
+        reference_handle = mask_open(artifact, ENTRY, vocab)
+        try:
+            reference = [mask_step(reference_handle, prefix) for prefix in prefixes]
+        finally:
+            mask_free(reference_handle)
+    handle = mask_open(artifact, ENTRY, vocab)
+    try:
+        assert type(handle) is native.MaskSession
+        previous_expected = None
+        previous_wire = None
+        for prefix, expected in zip(prefixes, reference):
+            wire = mask_step(handle, prefix)
+            assert wire == expected, prefix
+            if previous_expected is not None:
+                if expected == previous_expected:
+                    assert wire is previous_wire, (
+                        "an unchanged mask must return the same bytes object",
+                        prefix,
+                    )
+                else:
+                    assert wire is not previous_wire, (
+                        "a changed mask must return a fresh bytes object",
+                        prefix,
+                    )
+            # Repeating the same prefix repeats the mask: same object.
+            again = mask_step(handle, prefix)
+            assert again == expected and again is wire, prefix
+            previous_expected = expected
+            previous_wire = wire
+    finally:
+        mask_free(handle)
+
+    # The advance path carries the same contract across the trajectory.
+    handle = mask_open(artifact, ENTRY, vocab)
+    try:
+        prefix = ""
+        expected_by_prefix = dict(zip(prefixes, reference))
+        wire = mask_step(handle, "")
+        for ch in DOC[:20]:
+            prefix += ch
+            wire = mask_advance(handle, ch)
+            if prefix in expected_by_prefix:
+                assert wire == expected_by_prefix[prefix], prefix
+    finally:
+        mask_free(handle)
+
+    # A superseded wire is released by the session: after a later changed
+    # step the only references to it are this test's own.
+    probe_prefixes = ["", "{", "[", '"', '{"key": 1', '{"key": 2']
+    expected_by_prefix = {}
+    with monkeypatch.context() as patch:
+        patch.setattr(_ffi, "_native", None)
+        reference_handle = mask_open(artifact, ENTRY, vocab)
+        try:
+            for prefix in probe_prefixes:
+                expected_by_prefix[prefix] = mask_step(reference_handle, prefix)
+        finally:
+            mask_free(reference_handle)
+    handle = mask_open(artifact, ENTRY, vocab)
+    try:
+        first_prefix = probe_prefixes[0]
+        second_prefix = next(
+            prefix
+            for prefix in probe_prefixes[1:]
+            if expected_by_prefix[prefix] != expected_by_prefix[first_prefix]
+        )
+        old = mask_step(handle, first_prefix)
+        new = mask_step(handle, second_prefix)
+        assert old == expected_by_prefix[first_prefix]
+        assert new == expected_by_prefix[second_prefix]
+        assert old is not new
+        del new
+        # `old` is held by this local only: the session left no reference
+        # behind. Compared against a fresh local-only bytes of the same
+        # content — sys.getrefcount's own convention changed in 3.14 and
+        # free-threaded builds report biased counts, so an absolute
+        # number is not portable.
+        fresh = bytes(bytearray(old))
+        assert fresh is not old and fresh == old
+        assert sys.getrefcount(old) == sys.getrefcount(fresh)
+    finally:
+        mask_free(handle)
+
