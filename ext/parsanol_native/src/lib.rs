@@ -2395,6 +2395,10 @@ impl MaskSession {
                     ));
                 }
                 inner.wire_len = needed;
+                // The cached wire object belonged to the old grammar; the
+                // primed step invalidated the engine's tracked baseline, so
+                // the next tracked step materialises a fresh wire.
+                inner.clear_cached_wire();
                 Ok(PyBytes::new(py, &buf[..needed]))
             }
             Err((oracle, error)) => {
