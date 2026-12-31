@@ -55,6 +55,16 @@ def __getattr__(name: str):
             return version("parsanol")
         except PackageNotFoundError:  # running from a source checkout
             return "0.0.0.dev0"
+    if name == "langs":
+        # The language-pack door (`parsanol.langs`) is an explicit opt-in:
+        # importing it reads the pack index, so it never loads with the
+        # package. `import parsanol.langs` works without this branch;
+        # this resolves the attribute on the package.
+        import importlib
+
+        module = importlib.import_module(f"{__name__}.langs")
+        globals()[name] = module
+        return module
     if name == "TestRun":
         # Resolves lazily (PEP 562), the same reason as `__version__`: the
         # class is a dataclass, and importing `dataclasses` (+inspect) at
