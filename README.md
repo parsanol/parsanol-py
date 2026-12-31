@@ -209,6 +209,109 @@ interpreter, and `ci.yml` has a 3.14t leg. The published abi3 wheels are
 built for the GIL ABI and do not load on free-threaded builds — shipping
 free-threaded wheels is a separate `wheels.yml` matrix.
 
+## Choosing parsanol as the backend
+
+`parsanol.contrib.structured_output` adapts the engine's mask ABI
+(`mask_open` / `mask_step` / `mask_advance_into`, the llguidance wire) to
+the three structured-output surfaces serving stacks plug into. The vLLM
+and SGLang modules subclass the real interface base class when it imports
+and mirror the same shape otherwise; the llguidance module mirrors
+`LLInterpreter`'s method surface (llguidance's interpreter is a Rust
+extension type). No vLLM, SGLang, llguidance, or torch dependency is
+required — the mask math runs on plain Python lists when torch is absent:
+
+| module | mirrors | entry points |
+|---|---|---|
+| `structured_output.vllm` | vLLM v0.36.0 `vllm/v1/structured_output/backend_types.py` | `ParsanolStructuredOutputBackend` (`compile_grammar`, `validate_request`, `destroy`), `ParsanolStructuredOutputGrammar` (`accept_tokens`, `validate_tokens`, `rollback`, `fill_bitmask`, `is_terminated`, `reset`), `validate_parsanol_grammar(sampling_params)` |
+| `structured_output.sglang` | SGLang v1.0.1 `srt/constrained/base_grammar_backend.py` | `ParsanolGrammarBackend` (`dispatch_json` / `dispatch_regex` / `dispatch_ebnf`, cache) → `ParsanolGrammarObject` (`accept_token`, `try_accept_tokens`, `fill_vocab_mask`, `allocate_vocab_mask`, `apply_vocab_mask`, `copy`) |
+| `structured_output.llguidance` | llguidance v1.11.0 `LLInterpreter` (`_lib.pyi`) | `ParsanolInterpreter` (`compute_mask`, `compute_mask_into`, `unsafe_compute_mask_ptr`, `commit_token`, `validate_tokens_raw`, `process_prompt`, `deep_copy`, `is_accepting`, `stop_reason`, `has_pending_stop`) |
+
+All three run over one shared `ParsanolMaskSession`: one engine mask
+handle per request, the incremental `mask_advance_into` step (flat in the
+prefix length), the serving contract's validate / accept / rollback /
+reset with a rejected token list leaving the state untouched, and
+batch-aware per-request row fills into a `torch.Tensor` (int32 — the
+serving stacks' own bitmask type, the one `llguidance.torch` fills), the
+pure `Bitmask`, or a list of rows.
+
+```python
+from parsanol.contrib.structured_output import (
+    Bitmask, ParsanolStructuredOutputBackend, StructuredOutputOptions)
+
+backend = ParsanolStructuredOutputBackend(vocab=[(0, "a"), (1, "b"), (2, "ab")])
+grammar = backend.compile_grammar(StructuredOutputOptions.GRAMMAR,
+                                  'start: "a" "b"')       # PARG artifact, EBNF, or Lark
+mask = Bitmask.allocate(1, 3)                             # a torch int32 tensor works too
+grammar.fill_bitmask(mask, 0)                             # bits 0 and 2: "a" and "ab"
+assert grammar.accept_tokens("req-1", [0])                # "a"
+assert grammar.validate_tokens([1]) == [1]                # "b" continues, unadvanced
+assert grammar.accept_tokens("req-1", [1])                # "ab": the grammar terminates
+```
+
+### Grammar inputs
+
+The engine's mask oracle runs on a PARG artifact; the adapters accept, and
+lower to a checksummed `parsanol-tree/v2` artifact the engine verifies at
+`mask_open` exactly like a compiled one:
+
+- **PARG artifacts** (JSON envelopes) — passed through;
+- **regex** (the vLLM `REGEX` / SGLang `regex` kind) — a full-match `Re` atom;
+- **EBNF / Lark** grammar text (vLLM `GRAMMAR`, SGLang `ebnf`, the
+  `LLInterpreter` grammar) — the expression subset PARG's own
+  `export("xgrammar")` (EBNF) and `export("llguidance")` (Lark) emit:
+  literals, character classes, `/regex/` terminals, groups, alternation,
+  `?`/`*`/`+`/`{m,n}`, rule references and recursion. Constructs outside
+  the subset (`%import`, `~` ranges, aliases) are refused by name;
+- **choices** — an alternation of literals;
+- **JSON Schema** — needs the engine's JSON Schema → PARG lowering
+  (parsanol-rs#1227); until it lands JSON requests raise
+  `UnsupportedGrammarError` naming the issue (SGLang's `dispatch_json`
+  returns an `InvalidGrammarObject`), or route through the
+  `schema_lowering=` hook.
+
+The vocabulary is the decoded `(token id, text)` list — the same contract
+`parsanol.contrib.vllm.ParsanolLogitsProcessor` takes (`vocab=`, or
+`n_vocab` / `vocab_size` for the model width); the engine's mask oracle
+is text-driven, so an HF or SGLang tokenizer object alone does not carry
+the decoded token texts. The oracle is terminal-granular: a token must
+complete the PARG terminal it enters (a token may span several terminals)
+— the same contract the engine's own logits processor steps.
+
+### Cost
+
+The adapters add a mask-row copy and token bookkeeping to the engine's
+incremental advance. Per step against the raw `mask_advance_into` call on
+the JSON cell (28-step mask-admitted walk, 256 single-byte + inert filler
+vocabulary, pure `Bitmask` rows, host load 226–307): raw **1.04 µs**
+(32k) / **1.38 µs** (128k) CPU min, the three adapter shapes **5.00–5.33
+µs** (32k) / **6.33–6.83 µs** (128k) CPU min — ~4–5.5 µs of adapter
+overhead per step, median deltas inside the host load noise (~220 µs/step
+medians at load ~300). With torch int32 tensor rows the row fill adds
+~4 µs more. Measurements, host load, the accepting-probe cost of the
+stop-id policy and the decomposition:
+[benchmarks/receipts/2026-12-31-structured-output-adapters.md](benchmarks/receipts/2026-12-31-structured-output-adapters.md).
+
+### Honest boundaries
+
+- **no forced / jump-forward tokens yet** — the engine mask ABI has no
+  forced-token stream, so `commit_token` returns `backtrack=0`,
+  `tokens=[sampled_token]` and `enable_ff_tokens` is accepted but unused
+  (parsanol-rs#1229);
+- **JSON Schema / structural tags** are refused until the engine lowering
+  (parsanol-rs#1227) ships, or go through `schema_lowering=`;
+- **a regex lowers to one `Re` atom** — with the terminal-granular oracle
+  a token must complete the match (e.g. `[0-9]+` advances digit by digit;
+  `[0-9]{4}` wants one token holding four digits), until the engine's
+  regex-to-PARG lowering lands;
+- **stop ids** (`stop_token_ids` / `eos_token_ids` / `eos_token_id`) are
+  masked until the prefix parses fully (the accepting state) and allowed
+  once it does; accepting a stop token ends the grammar. With stop ids
+  configured the accepting check parses the prefix per step (the engine
+  mask ABI carries no accepting bit); with none, a grammar whose mask
+  drains at an accepting prefix terminates there;
+- **the vocabulary is supplied by the caller** (decoded token texts), not
+  extracted from a tokenizer object.
+
 ## Releases
 
 parsanol is one product on **four runtimes**: **rs** (crates.io +
