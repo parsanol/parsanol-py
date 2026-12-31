@@ -2347,6 +2347,69 @@ impl MaskSession {
         self.step_with_hint(py, token, None, true)
     }
 
+    /// Re-target the session to a new artifact entry over its committed
+    /// prefix (rs#1231) and return the next-step mask at that prefix as
+    /// Python `bytes` — the same wire `step` / `advance` return, and
+    /// byte-identical to a fresh `open(new)` replayed to the committed
+    /// prefix. The committed prefix is the session's own (the text last
+    /// stepped or advanced through). `entry=None` selects the artifact's
+    /// default entry. A prefix the new grammar rejects raises
+    /// `ParsanolError` (the message names the failure byte position) and
+    /// leaves the session on its old grammar.
+    #[pyo3(signature = (artifact_json, entry=None))]
+    fn update<'py>(
+        &self,
+        py: Python<'py>,
+        artifact_json: &Bound<'py, PyString>,
+        entry: Option<&Bound<'py, PyString>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let artifact = py_string_owned(py, artifact_json)?;
+        let entry = match entry {
+            Some(text) => Some(py_string_owned(py, text)?),
+            None => None,
+        };
+        let mut guard = self.inner.lock_py_attached(py);
+        let inner = &mut *guard;
+        let Some(mut oracle) = inner.oracle.take() else {
+            return Err(raise_parsanol(py, "null mask handle or out pointer".into()));
+        };
+        // The artifact decode and quotient-trie rebuild dominate the
+        // update: release the interpreter for the engine call, as the
+        // mask open does (the session lock is held for the call).
+        let outcome = py.detach(move || {
+            let mut buf = vec![0u8; oracle.wire_len()];
+            match oracle.update_wire_into(&artifact, entry.as_deref(), &mut buf) {
+                Ok(needed) => Ok((oracle, buf, needed)),
+                Err(error) => Err((oracle, error)),
+            }
+        });
+        match outcome {
+            Ok((oracle, buf, needed)) => {
+                inner.oracle = Some(oracle);
+                if needed != buf.len() {
+                    // The wire length is fixed by the vocabulary, which an
+                    // update retains.
+                    return Err(raise_parsanol(
+                        py,
+                        "mask update failed: unstable wire length".into(),
+                    ));
+                }
+                inner.wire_len = needed;
+                // The cached wire object belonged to the old grammar; the
+                // primed step invalidated the engine's tracked baseline, so
+                // the next tracked step materialises a fresh wire.
+                inner.clear_cached_wire();
+                Ok(PyBytes::new(py, &buf[..needed]))
+            }
+            Err((oracle, error)) => {
+                // The engine's refusal is transactional: the old grammar
+                // session is intact and stays installed.
+                inner.oracle = Some(oracle);
+                Err(raise_parsanol(py, error.to_string()))
+            }
+        }
+    }
+
     /// Release the engine session. Idempotent.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let (oracle, cached) = {

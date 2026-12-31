@@ -326,6 +326,10 @@ class NativeContext:
     def mask_step(self, handle: MaskHandle, prefix: str) -> bytes:
         return _mask_step_python(handle, prefix, context=self)
 
+    def mask_update(self, handle: MaskHandle, artifact_json: str,
+                    entry: str | None = None) -> bytes:
+        return mask_update(handle, artifact_json, entry, context=self)
+
     def mask_free(self, handle: MaskHandle) -> None:
         mask_free(handle, context=self)
 
@@ -1099,6 +1103,77 @@ def _mask_advance_python(handle: MaskHandle, token: str | bytes, *, context: Nat
             "(rs#1168 mask advance ABI)"
         )
     return _mask_advance_ctypes(handle, token, context=context)
+
+
+def _mask_update_ctypes(handle: MaskHandle, artifact_json: str, entry: str | None = None,
+                        *, context: NativeContext | None = None) -> bytes:
+    """The ctypes path of `mask_update` (rs#1231): the cdylib's
+    `parsanol_mask_update`, which re-targets the handle over its committed
+    prefix and writes the next-step mask there. Reached only for a handle
+    the compiled binding does not own (an integer ctypes handle)."""
+    if context is None:
+        lib = _lib or load()
+    else:
+        lib = context._lib or context.load()
+    update = _typed_fn(
+        lib, "parsanol_mask_update",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+         ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)],
+        ctypes.c_int,
+    )
+    if update is None:
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_mask_update "
+            "(rs#1231 grammar-update ABI)"
+        )
+    key = (id(lib), handle, _thread_id())
+    buf = _MASK_BUFFERS.get(key)
+    if buf is None:
+        buf = ctypes.create_string_buffer(4096)
+        _MASK_BUFFERS[key] = buf
+    out_len = ctypes.c_size_t()
+    artifact_bytes = artifact_json.encode("utf-8")
+    entry_bytes = entry.encode("utf-8") if entry is not None else None
+    while True:
+        rc = update(
+            ctypes.c_void_p(handle),
+            artifact_bytes,
+            entry_bytes,
+            ctypes.cast(buf, ctypes.c_void_p),
+            len(buf),
+            ctypes.byref(out_len),
+        )
+        if rc == _BUFFER_TOO_SMALL:
+            buf = ctypes.create_string_buffer(out_len.value)
+            _MASK_BUFFERS[key] = buf
+            continue
+        if rc != 0:
+            raise ParsanolError(_last_error(context=context) or "mask update failed")
+        return bytes(buf.raw[: out_len.value])
+
+
+def mask_update(handle: MaskHandle, artifact_json: str, entry: str | None = None,
+                *, context: NativeContext | None = None) -> bytes:
+    """Re-target a live mask session to a new artifact entry over its
+    committed prefix (rs#1231) and return the next-step token bitmask at
+    that prefix, in the llguidance wire format — the same bytes `mask_step`
+    / `mask_advance` return, and byte-identical to a fresh
+    `mask_open(new)` replayed to the committed prefix.
+
+    The committed prefix is the session's own: the text last stepped
+    (`mask_step`) or advanced through (`mask_advance`). `entry=None`
+    selects the new artifact's default entry. The session's vocabulary is
+    reused (no vocabulary argument). A committed prefix the new grammar
+    rejects raises ParsanolError naming the failure byte position, and
+    leaves the session on its old grammar.
+    """
+    native = _get_native()
+    if native is not None and type(handle) is native.MaskSession:
+        try:
+            return handle.update(artifact_json, entry)
+        except native.NativeError as error:
+            raise ParsanolError(str(error)) from None
+    return _mask_update_ctypes(handle, artifact_json, entry, context=context)
 
 
 def __getattr__(name: str):
