@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 
 from . import _ffi
 from .bindings import Bindings, canonical
@@ -14,7 +13,24 @@ from ._json_lite import dumps, loads
 # null is a legacy artifact (accepted); present must be a
 # major.minor.patch string whose major this runtime loads.
 SUPPORTED_SCHEMA_MAJOR = 1
-_SCHEMA_VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)\Z")
+
+
+def _schema_major(schema_version) -> int | None:
+    """The major part of a MAJOR.MINOR.PATCH string, or None when malformed.
+
+    A plain string split, not a regex: `re` is imported by nothing else on
+    the package import path, and its import chain (enum/functools/
+    sre_compile/...) was the heaviest stdlib cost on the artifact-load lane
+    (~3 ms CPU on the shared receipt host, rs#1216). `str.isdecimal`
+    matches `\\d`'s Unicode decimal digits; `int()` parses them as the
+    regex path did.
+    """
+    if not isinstance(schema_version, str):
+        return None
+    parts = schema_version.split(".")
+    if len(parts) != 3 or not all(part.isdecimal() for part in parts):
+        return None
+    return int(parts[0])
 
 
 class SchemaVersionError(ValueError):
@@ -30,15 +46,14 @@ def validate_schema_version(schema_version) -> None:
     """
     if schema_version is None:
         return
-    match = (isinstance(schema_version, str)
-             and _SCHEMA_VERSION_PATTERN.match(schema_version))
-    if not match:
+    major = _schema_major(schema_version)
+    if major is None:
         raise SchemaVersionError(
             f"artifact schema_version {schema_version!r} is malformed "
             f"(want MAJOR.MINOR.PATCH; this runtime supports "
             f"{SUPPORTED_SCHEMA_MAJOR}.x.y)"
         )
-    if int(match.group(1)) != SUPPORTED_SCHEMA_MAJOR:
+    if major != SUPPORTED_SCHEMA_MAJOR:
         raise SchemaVersionError(
             f"artifact schema_version {schema_version!r} is not supported "
             f"by this runtime (supports {SUPPORTED_SCHEMA_MAJOR}.x.y) — "

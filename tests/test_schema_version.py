@@ -61,3 +61,23 @@ def test_rejects_unsupported_schema_versions(tmp_path, tag):
 
 def test_schema_version_error_is_a_value_error():
     assert issubclass(SchemaVersionError, ValueError)
+
+
+def test_the_schema_version_parser_matches_the_regex_it_replaced():
+    # rs#1216: `import re` left the artifact module; the hand-rolled split
+    # must accept/reject exactly what the old `^(\d+)\.(\d+)\.(\d+)\Z`
+    # did (Unicode decimal digits included, no trailing newline).
+    import re
+
+    from parsanol.artifact import _schema_major
+
+    pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)\Z")
+    values = [
+        "1.0.0", "1.9.9", "2.0.0", "0.9.0", "01.2.3", "1.2", "1.2.3.4",
+        "v1.0.0", "1.0.0\n", " 1.0.0", "1.0.0 ", "", "1..0", "1.2.3-beta",
+        "+1.0.0", "1.0.+3", "١.٠.٠", "1.2.٣", 1, None, 1.0, ["1.0.0"],
+    ]
+    for value in values:
+        match = pattern.match(value) if isinstance(value, str) else None
+        expected = int(match.group(1)) if match else None
+        assert _schema_major(value) == expected, value
