@@ -186,7 +186,7 @@ def test_the_load_leg_imports_neither_re_nor_the_native_extension():
     assert imported(
         'import parsanol\n'
         f'a = parsanol.PargArtifact.from_path({fixture!r})\n'
-        f'text = open({edition2!r}).read()\n'
+        f'text = open({edition2!r}, encoding="utf-8").read()\n'
         'packed = parsanol.PargArtifact.from_bytes(parsanol.PargArtifact.pack(text))\n'
         'assert a.entry_names() and packed.entry_names()\n'
     ) == []
