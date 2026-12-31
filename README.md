@@ -142,6 +142,34 @@ artifact = PargArtifact.from_path("demo.artifact.pargc")   # or .json
 The format, the C ABI and the measurement:
 [parsanol-rs: docs/PACKED-ARTIFACTS.md](https://github.com/parsanol/parsanol-rs/blob/main/docs/PACKED-ARTIFACTS.md).
 
+### The language pack: `parsanol.langs`
+
+The language pack is the indexed distribution of the parsanol/grammars
+registry (733 lite languages, 556 ANTLR-port units, 12 hand-written deep
+flavors; built by `tools/pack/build_pack.py` there into `index.json` +
+one packed `.pargc` per language). `parsanol.langs` opens the right
+artifact for a language name or a file path:
+
+```python
+import parsanol
+from parsanol import langs
+
+art = langs.open("python")                       # primary artifact
+art = langs.open_for_path("foo.py")              # .py -> python
+art = langs.open("python", tier="lite")          # the Semalume tokenizer
+art = langs.open("python", unit="python_python3")  # a specific deep unit
+for lang in langs.available():                   # the index listing
+    print(lang["id"], lang["tier"], lang["primary"]["path"])
+```
+
+The pack directory comes from the `pack=` argument or the
+`PARSANOL_LANGPACK` environment variable (the pack directory or its
+`index.json`). Artifact bytes are verified against the index SHA-256
+before the engine loads them. The selection rules, path lookup
+(extension / exact filename / glob), error types and the editor-facing
+registry with the wasm `PargArtifact` loading path are documented in
+[`docs/LANGPACK.md`](docs/LANGPACK.md).
+
 ### The parse call's cost (measured 2026-12-30)
 
 `artifact.parse(text, entry)` returns the engine's shaped tree as Python
