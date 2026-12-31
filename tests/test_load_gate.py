@@ -159,3 +159,56 @@ def test_the_mirror_verifies_once_an_artifact_loads():
     with pytest.raises(ValueError, match='checksum mismatch'):
         PargArtifact(json.dumps(envelope))
     assert PargArtifact.from_path(FIXTURE).entry_names()  # the sealed one loads
+
+
+def test_the_load_leg_imports_neither_re_nor_the_native_extension():
+    # rs#1216: the artifact-load lane (`import parsanol;
+    # PargArtifact.from_path`, the same-host load axis) must not pay the
+    # `re` import (the schema-version check is a plain string split) nor
+    # the compiled binding (~14 MB `.so`, dlopened lazily on the first
+    # native use; the JSON and packed loads run through the ctypes
+    # library). The probe imports nothing before `parsanol` — `json`
+    # would pull `re` in itself.
+    def imported(code: str) -> list[str]:
+        probe = (
+            "import sys\n"
+            f"{code}\n"
+            "print('|'.join(m for m in ('re', 'parsanol._native') if m in sys.modules))\n"
+        )
+        done = subprocess.run([sys.executable, '-c', probe],
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        return [name for name in done.stdout.strip().split('|') if name]
+
+    fixture = str(FIXTURE)
+    edition2 = str(Path(__file__).parent / 'fixtures/constrain_json.json')
+    assert imported('import parsanol') == []
+    assert imported(
+        'import parsanol\n'
+        f'a = parsanol.PargArtifact.from_path({fixture!r})\n'
+        f'text = open({edition2!r}).read()\n'
+        'packed = parsanol.PargArtifact.from_bytes(parsanol.PargArtifact.pack(text))\n'
+        'assert a.entry_names() and packed.entry_names()\n'
+    ) == []
+
+
+def test_the_native_binding_and_mask_entries_resolve_lazily():
+    # rs#1216: `_ffi._native`, `mask_step` and `mask_advance` are resolved
+    # by the module __getattr__ on first read (cached in the module
+    # globals afterwards), so a load-only process never imports the
+    # extension while the mask call still gets the extension's vectorcall
+    # dispatcher.
+    from parsanol import _ffi
+
+    native = _ffi._native
+    if native is None:
+        pytest.skip('the compiled binding is not available')
+    assert _ffi._native is native
+    assert _ffi.mask_step is (
+        getattr(native, 'mask_step_dispatch', None) or _ffi._mask_step_python
+    )
+    assert _ffi.mask_advance is (
+        getattr(native, 'mask_advance_dispatch', None) or _ffi._mask_advance_python
+    )
+    assert vars(_ffi)['mask_step'] is _ffi.mask_step
+

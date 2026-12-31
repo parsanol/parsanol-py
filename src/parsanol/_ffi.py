@@ -17,22 +17,29 @@ from ._json_lite import dumps, loads
 # The compiled binding (parsanol-py#177): a PyO3 extension linked against
 # the pinned engine. Absent on a pure-Python install (sdist / unsupported
 # platform), where the ctypes path below runs unchanged.
-try:
-    from . import _native
-except (ImportError, OSError):  # pragma: no cover - the ctypes fallback
-    _native = None
+#
+# Imported lazily (rs#1216): the extension is a ~14 MB shared object whose
+# dlopen costs ~1 ms of CPU on a cold start (more under memory pressure),
+# and the artifact-load lane (`import parsanol; PargArtifact.from_path`)
+# never needs it — the packed load runs through the ctypes library. The
+# module `__getattr__` at the bottom resolves `_ffi._native` on first
+# access (None when the extension is absent) and caches it; tests flipping
+# `_ffi._native = None` force the ctypes path exactly as before.
+def _load_native():
+    try:
+        from . import _native as module
+    except (ImportError, OSError):  # pragma: no cover - the ctypes fallback
+        return None
+    return module
 
-# The compiled binding's mask fast-path handles (rs#1168): resolved once at
-# import so a native step is one call — no `_native.MaskSession` attribute
-# lookup and no bound-method lookup per step. `mask_advance` exists from the
-# rs#1168 engine ABI on; an older extension leaves it None (the ctypes path
-# answers, or names the missing export). Tests flip `_ffi._native` to None to
-# force the ctypes path; the fast path tests `_native is not None` for that.
-_MASK_SESSION = _native.MaskSession if _native is not None else None
-_MASK_NATIVE_STEP = _native.mask_step if _native is not None else None
-_MASK_NATIVE_ADVANCE = (
-    getattr(_native, "mask_advance", None) if _native is not None else None
-)
+
+def _get_native():
+    """The compiled binding module, or None; imported on first use."""
+    if "_native" in globals():
+        return globals()["_native"]
+    module = _load_native()
+    globals()["_native"] = module
+    return module
 
 # A mask handle: the compiled binding's session object (MaskSession), or
 # the cdylib's opaque pointer integer on the ctypes path.
@@ -317,7 +324,7 @@ class NativeContext:
         return mask_open(artifact_json, entry, vocab, context=self)
 
     def mask_step(self, handle: MaskHandle, prefix: str) -> bytes:
-        return mask_step(handle, prefix, context=self)
+        return _mask_step_python(handle, prefix, context=self)
 
     def mask_free(self, handle: MaskHandle) -> None:
         mask_free(handle, context=self)
@@ -486,8 +493,11 @@ _NATIVE_ENGINE_VERSION: str | None = None
 def _native_engine_version() -> str:
     global _NATIVE_ENGINE_VERSION
     if _NATIVE_ENGINE_VERSION is None:
+        native = _get_native()
         try:
-            _NATIVE_ENGINE_VERSION = _native.engine_version()
+            _NATIVE_ENGINE_VERSION = (
+                native.engine_version() if native is not None else ""
+            )
         except Exception:  # pragma: no cover - a broken extension stays off
             _NATIVE_ENGINE_VERSION = ""
     return _NATIVE_ENGINE_VERSION
@@ -502,7 +512,7 @@ def _native_eligible(context: "NativeContext | None", version: str | None) -> bo
     with its own library, or a library of another version (an older
     `PARSANOL_CDYLIB`), keeps the ctypes path.
     """
-    if _native is None or not version:
+    if _get_native() is None or not version:
         return False
     if context is not None:
         if not isinstance(context, NativeContext) or context.library_path is not None:
@@ -521,21 +531,22 @@ def _native_ready(context: "NativeContext | None" = None) -> bool:
 
 def parse_shaped(grammar_json: str, input_text: str, *, context: NativeContext | None = None) -> dict | list | str | None:
     """Shaped (parsanol-shape) tree as Python objects; None on rejection."""
-    if context is None and _native is not None:
+    native = _get_native()
+    if context is None and native is not None:
         if _version is None:
             load()
         if _version == _native_engine_version() and type(grammar_json) is str and type(input_text) is str:
             try:
-                return _native.parse_shaped(grammar_json, input_text)
-            except _native.NativeError as error:
+                return native.parse_shaped(grammar_json, input_text)
+            except native.NativeError as error:
                 raise ParsanolError(str(error)) from None
     lib = _loaded_lib(context)
     version = _version if context is None else context._version
     if (isinstance(grammar_json, str) and isinstance(input_text, str)
             and _native_eligible(context, version)):
         try:
-            return _native.parse_shaped(grammar_json, input_text)
-        except _native.NativeError as error:
+            return native.parse_shaped(grammar_json, input_text)
+        except native.NativeError as error:
             raise ParsanolError(str(error)) from None
     handle = _prepared_grammar(grammar_json, lib, context=context)
     if handle is not None:
@@ -962,10 +973,11 @@ def mask_open(artifact_json: str, entry: str | None = None,
     version = context._version if context is not None else _version
     vocab_wire = _vocab_wire_text(vocab)
     if _native_eligible(context, version):
+        native = _get_native()
         wire_len = _vocab_wire_len(vocab) if vocab is not None else None
         try:
-            return _native.mask_open(artifact_json, entry, vocab_wire, wire_len)
-        except _native.NativeError as error:
+            return native.mask_open(artifact_json, entry, vocab_wire, wire_len)
+        except native.NativeError as error:
             raise ParsanolError(str(error)) from None
     if vocab_wire is not None:
         vocab_wire = vocab_wire.encode("utf-8")
@@ -1013,57 +1025,87 @@ def _mask_advance_ctypes(handle: MaskHandle, token: str | bytes, *, context: Nat
     return advance(token.encode("utf-8") if isinstance(token, str) else token)
 
 
-if _native is not None and hasattr(_native, "mask_step_dispatch"):
-    # The compiled binding's module function is the public entry (rs#1168):
-    # one vectorcall into the extension for a session handle — no Python
-    # wrapper frame and no handle-type lookup per step; any other handle is
-    # handed to `_mask_step_ctypes` by the extension.
-    mask_step = _native.mask_step_dispatch
-else:
-    def mask_step(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
-        """The next-step token bitmask at `prefix` (the consumed text so
-        far), in the llguidance wire format: bit i of word i/32 (packed
-        little-endian u32 words) = token i allowed. The bytes legitimately
-        contain interior NULs — this returns the exact wire length, never
-        stopping at a NUL. The buffer is freed engine-side before returning.
-        `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
-        """
-        if _native is not None and type(handle) is _MASK_SESSION:
+def _mask_step_python(handle: MaskHandle, prefix: str | bytes, *, context: NativeContext | None = None) -> bytes:
+    """The next-step token bitmask at `prefix` (the consumed text so
+    far), in the llguidance wire format: bit i of word i/32 (packed
+    little-endian u32 words) = token i allowed. The bytes legitimately
+    contain interior NULs — this returns the exact wire length, never
+    stopping at a NUL. The buffer is freed engine-side before returning.
+    `prefix` may be the UTF-8 bytes already (no re-encode on the hot path).
+
+    The Python fallback of `_ffi.mask_step` (the compiled binding's
+    `mask_step_dispatch`, when exported, is the public entry — resolved in
+    the module `__getattr__`).
+    """
+    native = _get_native()
+    if native is not None and type(handle) is native.MaskSession:
+        try:
+            return native.mask_step(handle, prefix)
+        except native.NativeError as error:
+            raise ParsanolError(str(error)) from None
+    return _mask_step_ctypes(handle, prefix, context=context)
+
+
+def _mask_advance_python(handle: MaskHandle, token: str | bytes, *, context: NativeContext | None = None) -> bytes:
+    """Append the chosen token's text to the session's own prefix and
+    return the next-step token bitmask at the extended prefix (rs#1168):
+    the same bytes `mask_step(handle, previous_prefix + token)` returns, in
+    the same llguidance wire format. Only the token crosses per step — the
+    prefix is the session's, so the step is flat in the prefix length (a
+    token-by-token generation is not quadratic in the prefix).
+
+    The session's prefix is the artifact of its whole history: call
+    `mask_step(handle, prefix)` to rewind to a (possibly shorter) prefix;
+    advancing from the rewound prefix extends that one. A failed call
+    (invalid UTF-8, a closed handle, a missing export) leaves the prefix
+    unchanged.
+
+    The Python fallback of `_ffi.mask_advance` (the compiled binding's
+    `mask_advance_dispatch`, when exported, is the public entry).
+    """
+    native = _get_native()
+    if native is not None and type(handle) is native.MaskSession:
+        advance = getattr(native, "mask_advance", None)
+        if advance is not None:
             try:
-                return _MASK_NATIVE_STEP(handle, prefix)
-            except _native.NativeError as error:
+                return advance(handle, token)
+            except native.NativeError as error:
                 raise ParsanolError(str(error)) from None
-        return _mask_step_ctypes(handle, prefix, context=context)
+        raise ParsanolError(
+            "the loaded parsanol._native lacks mask_advance "
+            "(rs#1168 mask advance ABI)"
+        )
+    return _mask_advance_ctypes(handle, token, context=context)
 
 
-if _native is not None and hasattr(_native, "mask_advance_dispatch"):
-    mask_advance = _native.mask_advance_dispatch
-else:
-    def mask_advance(handle: MaskHandle, token: str | bytes, *, context: NativeContext | None = None) -> bytes:
-        """Append the chosen token's text to the session's own prefix and
-        return the next-step token bitmask at the extended prefix (rs#1168):
-        the same bytes `mask_step(handle, previous_prefix + token)` returns, in
-        the same llguidance wire format. Only the token crosses per step — the
-        prefix is the session's, so the step is flat in the prefix length (a
-        token-by-token generation is not quadratic in the prefix).
+def __getattr__(name: str):
+    """Resolve the compiled-binding entries lazily (rs#1216).
 
-        The session's prefix is the artifact of its whole history: call
-        `mask_step(handle, prefix)` to rewind to a (possibly shorter) prefix;
-        advancing from the rewound prefix extends that one. A failed call
-        (invalid UTF-8, a closed handle, a missing export) leaves the prefix
-        unchanged.
-        """
-        if _native is not None and type(handle) is _MASK_SESSION:
-            if _MASK_NATIVE_ADVANCE is not None:
-                try:
-                    return _MASK_NATIVE_ADVANCE(handle, token)
-                except _native.NativeError as error:
-                    raise ParsanolError(str(error)) from None
-            raise ParsanolError(
-                "the loaded parsanol._native lacks mask_advance "
-                "(rs#1168 mask advance ABI)"
-            )
-        return _mask_advance_ctypes(handle, token, context=context)
+    `_ffi._native` triggers the extension import on first access (None when
+    the extension is absent); the public `mask_step` / `mask_advance` names
+    resolve to the extension's vectorcall dispatchers when it exports them
+    (rs#1168: one call per step, no Python wrapper frame) and to the Python
+    fallbacks otherwise. Each resolution is cached in the module globals, so
+    a later access is a plain attribute read; a test assigning
+    `_ffi._native = None` shadows the lazy lookup as before.
+    """
+    if name == "_native":
+        return _get_native()
+    if name == "mask_step":
+        native = _get_native()
+        fn = getattr(native, "mask_step_dispatch", None) if native is not None else None
+        if fn is None:
+            fn = _mask_step_python
+        globals()["mask_step"] = fn
+        return fn
+    if name == "mask_advance":
+        native = _get_native()
+        fn = getattr(native, "mask_advance_dispatch", None) if native is not None else None
+        if fn is None:
+            fn = _mask_advance_python
+        globals()["mask_advance"] = fn
+        return fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # PARSANOL_ERROR_BUFFER_TOO_SMALL: the wire needs a longer buffer; the
@@ -1224,7 +1266,8 @@ def _mask_stepper_allocating(lib: ctypes.CDLL, handle: int,
 def mask_free(handle: MaskHandle, *, context: NativeContext | None = None) -> None:
     """Release a mask handle from mask_open. A freed handle must never
     be stepped again."""
-    if _native is not None and type(handle) is _native.MaskSession:
+    native = _get_native()
+    if native is not None and type(handle) is native.MaskSession:
         handle.close()
         return
     lib = context.load() if context is not None else load()
