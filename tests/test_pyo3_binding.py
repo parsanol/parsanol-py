@@ -809,8 +809,14 @@ def test_unchanged_mask_steps_reuse_the_cached_wire_bytes(monkeypatch) -> None:
         assert new == expected_by_prefix[second_prefix]
         assert old is not new
         del new
-        # `old` is held by this local and by getrefcount's argument only.
-        assert sys.getrefcount(old) == 2
+        # `old` is held by this local only: the session left no reference
+        # behind. Compared against a fresh local-only bytes of the same
+        # content — sys.getrefcount's own convention changed in 3.14 and
+        # free-threaded builds report biased counts, so an absolute
+        # number is not portable.
+        fresh = bytes(bytearray(old))
+        assert fresh is not old and fresh == old
+        assert sys.getrefcount(old) == sys.getrefcount(fresh)
     finally:
         mask_free(handle)
 
