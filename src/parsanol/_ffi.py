@@ -330,6 +330,11 @@ class NativeContext:
                     entry: str | None = None) -> bytes:
         return mask_update(handle, artifact_json, entry, context=self)
 
+    def mask_advance_forced(self, handle: MaskHandle, token: str | bytes | None = None,
+                            max_forced: int = 256):
+        return _mask_advance_forced_python(handle, token, max_forced, context=self)
+
+
     def mask_free(self, handle: MaskHandle) -> None:
         mask_free(handle, context=self)
 
@@ -1176,6 +1181,105 @@ def mask_update(handle: MaskHandle, artifact_json: str, entry: str | None = None
     return _mask_update_ctypes(handle, artifact_json, entry, context=context)
 
 
+def _mask_advance_forced_ctypes(handle: MaskHandle, token: str | bytes | None = None,
+                                max_forced: int = 256, *,
+                                context: NativeContext | None = None):
+    """The ctypes path of `mask_advance_forced` (rs#1229): the cdylib's
+    `parsanol_mask_advance_forced_into` entry — the mask wire into one
+    buffer per (library, handle, thread) and the forced run as a JSON
+    result (`{"tokens": [...], "text": ..., "count": N, "truncated": ...}`).
+    Returns `(mask, forced_ids, forced_text, truncated)`."""
+    if context is None:
+        lib = _lib or load()
+    else:
+        lib = context._lib or context.load()
+    fn = _typed_fn(
+        lib, "parsanol_mask_advance_forced_into",
+        [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t,
+         ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+         ctypes.POINTER(ctypes.c_void_p)],
+        ctypes.c_int,
+    )
+    if fn is None:
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_mask_advance_forced_into "
+            "(rs#1229 forced-token ABI)"
+        )
+    free = _typed_fn(lib, "parsanol_parg_free", [ctypes.c_void_p], None)
+    if token is None:
+        data = b""
+    elif isinstance(token, str):
+        data = token.encode("utf-8")
+    elif isinstance(token, (bytes, bytearray)):
+        data = bytes(token)
+    else:
+        raise TypeError("token must be str, bytes or None")
+    key = (id(lib), handle, _thread_id())
+    buf = _MASK_BUFFERS.get(key)
+    if buf is None:
+        buf = ctypes.create_string_buffer(4096)
+        _MASK_BUFFERS[key] = buf
+    handle_p = ctypes.c_void_p(handle)
+    out_len = ctypes.c_size_t()
+    out_len_p = ctypes.cast(ctypes.byref(out_len), ctypes.POINTER(ctypes.c_size_t))
+    out_result = ctypes.c_void_p()
+    out_result_p = ctypes.cast(ctypes.byref(out_result), ctypes.POINTER(ctypes.c_void_p))
+    while True:
+        rc = fn(handle_p, data, len(data), max_forced,
+                ctypes.cast(buf, ctypes.c_void_p), len(buf), out_len_p, out_result_p)
+        if rc == 0:
+            break
+        if rc != _BUFFER_TOO_SMALL:
+            raise ParsanolError(
+                _last_error(context=context) or f"mask advance forced failed (rc={rc})"
+            )
+        needed = out_len.value
+        if needed <= len(buf):
+            raise ParsanolError(
+                _last_error(context=context) or f"mask advance forced failed (rc={rc})"
+            )
+        buf = ctypes.create_string_buffer(needed)
+        _MASK_BUFFERS[key] = buf
+    try:
+        mask = buf.raw[:out_len.value]
+        info = loads(ctypes.string_at(out_result))
+    finally:
+        if out_result.value:
+            free(out_result)
+    return mask, info["tokens"], info["text"], bool(info["truncated"])
+
+
+def _mask_advance_forced_python(handle: MaskHandle, token: str | bytes | None = None,
+                                max_forced: int = 256, *,
+                                context: NativeContext | None = None):
+    """The forced-token advance step (rs#1229): append `token`'s text to the
+    session's own prefix (`None` = the state at the current prefix), then
+    append the tokens the grammar forces — the vocabulary tokens spelling
+    the allowed set's longest common prefix (the forced byte/char prefix) —
+    until the next branching state or `max_forced` forced tokens. Returns
+    `(mask, forced_ids, forced_text, truncated)`: the mask wire at the final
+    state (the same bytes `mask_advance(handle, ...)` returns at that
+    prefix), the forced token ids in append order, the forced text they
+    cover, and whether the run stopped at `max_forced`.
+
+    The compiled `parsanol._native` session steps through the engine's Rust
+    API directly; any other handle takes the cdylib's
+    `parsanol_mask_advance_forced_into` path."""
+    native = _get_native()
+    if native is not None and type(handle) is native.MaskSession:
+        advance = getattr(native, "mask_advance_forced", None)
+        if advance is not None:
+            try:
+                return advance(handle, token, max_forced)
+            except native.NativeError as error:
+                raise ParsanolError(str(error)) from None
+        raise ParsanolError(
+            "the loaded parsanol._native lacks mask_advance_forced "
+            "(rs#1229 forced-token ABI)"
+        )
+    return _mask_advance_forced_ctypes(handle, token, max_forced, context=context)
+
+
 def __getattr__(name: str):
     """Resolve the compiled-binding entries lazily (rs#1216).
 
@@ -1202,6 +1306,10 @@ def __getattr__(name: str):
         if fn is None:
             fn = _mask_advance_python
         globals()["mask_advance"] = fn
+        return fn
+    if name == "mask_advance_forced":
+        fn = _mask_advance_forced_python
+        globals()["mask_advance_forced"] = fn
         return fn
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
