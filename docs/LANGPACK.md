@@ -90,6 +90,21 @@ Each language record carries:
   highest-evidence deep unit (parser/combined, `accepts_upstream`,
   accepted examples), else the lite tokenizer (a closure gap).
 
+> **`open("python")` is the Python 2.7 grammar.** The primary pick is
+> evidence-ranked, not a dialect-version preference: `python_python2_7_18`
+> is the only python unit in the closure with accepted upstream examples
+> (11 of 25); `python_python3` accepted 0 upstream examples and rejects
+> ordinary multi-statement code (`x = 1\nprint(x)\n`), and
+> `python_python3_14` accepted 0 of 20. Open the Python 3 grammar
+> explicitly with `langs.open("python", unit="python_python3")`; for
+> tokenization / highlighting use `langs.open("python", tier="lite")`
+> (the Semalume tokenizer). The same holds for `sql`: its primary is
+> `sql_informix-sql`, the highest-evidence unit (20 accepted upstream
+> examples), while `sql_postgresql` accepted 0 of 20 and
+> `sql_sqlite`/`sql_tsql`/`sql_trino` are weaker. Every candidate is
+> listed under the language's `deep` records and of course in
+> `available()`; select any of them with `unit=`.
+
 `open(name)` with the default `tier="auto"` loads `primary`.
 `tier="lite"` loads the tokenizer; `tier="deep"` requires a deep artifact
 (`LangPackError` for a closure gap); `tier="flavor"` requires a flavor;
