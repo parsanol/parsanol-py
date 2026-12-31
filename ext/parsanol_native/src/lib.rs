@@ -2309,6 +2309,109 @@ impl MaskSession {
     }
 }
 
+impl MaskSession {
+    /// The forced-token advance implementation (rs#1229): the token text
+    /// (None = empty: the state at the current prefix) as UTF-8, the
+    /// session's own prefix extended by it and by the forced run, and the
+    /// tuple `(mask_bytes, forced_ids, forced_text, truncated)`.
+    fn advance_forced_impl<'py>(
+        &self,
+        py: Python<'py>,
+        token: Option<&Bound<'py, PyAny>>,
+        max_forced: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let mut _encoded: Option<Bound<'py, PyBytes>> = None;
+        let text: &str = match token {
+            None => "",
+            Some(obj) => {
+                if let Ok(text) = obj.cast::<PyString>() {
+                    if let Some(as_utf8) = utf8_and_size() {
+                        let mut length: ffi::Py_ssize_t = 0;
+                        let pointer = unsafe { as_utf8(text.as_ptr(), &mut length) };
+                        if pointer.is_null() {
+                            return Err(PyErr::fetch(py));
+                        }
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(pointer as *const u8, length as usize)
+                        };
+                        // SAFETY: `PyUnicode_AsUTF8AndSize` returns UTF-8.
+                        unsafe { std::str::from_utf8_unchecked(raw) }
+                    } else {
+                        let bytes = utf8_bytes(py, text)?;
+                        let (pointer, length) = bytes_view(py, &bytes)?;
+                        let raw =
+                            unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
+                        _encoded = Some(bytes);
+                        // SAFETY: `PyUnicode_AsUTF8String` produces UTF-8.
+                        unsafe { std::str::from_utf8_unchecked(raw) }
+                    }
+                } else if let Ok(bytes) = obj.cast::<PyBytes>() {
+                    let (pointer, length) = bytes_view(py, bytes)?;
+                    let raw = unsafe { std::slice::from_raw_parts(pointer as *const u8, length) };
+                    std::str::from_utf8(raw)
+                        .map_err(|_| raise_parsanol(py, "token text is not valid UTF-8".into()))?
+                } else {
+                    return Err(PyTypeError::new_err("token must be str, bytes or None"));
+                }
+            }
+        };
+
+        let mut guard = self.inner.lock_py_attached(py);
+        let inner = &mut *guard;
+        if inner.oracle.is_none() {
+            return Err(raise_parsanol(py, "null mask handle or out pointer".into()));
+        }
+        if inner.wire_len == 0 {
+            let oracle = inner.oracle.as_ref().expect("checked non-null handle");
+            let needed = oracle.wire_len();
+            if needed == 0 {
+                return Err(raise_parsanol(
+                    py,
+                    "mask advance forced failed: zero wire length".into(),
+                ));
+            }
+            inner.wire_len = needed;
+        }
+        let mut capacity = inner.wire_len;
+        for _ in 0..3 {
+            let pointer =
+                unsafe { ffi::PyBytes_FromStringAndSize(ptr::null(), capacity as ffi::Py_ssize_t) };
+            if pointer.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            // SAFETY: a fresh owned reference to a bytes object of `capacity`
+            // bytes; the engine fills the whole wire, or the iteration is
+            // dropped on a short answer (never exposed to Python).
+            let bytes: Bound<'py, PyBytes> =
+                unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
+            let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
+            let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+            let result = {
+                let oracle = inner.oracle.as_mut().expect("checked non-null handle");
+                oracle.mask_advance_forced_into(text, max_forced, slice)
+            };
+            match result {
+                Ok(run) => {
+                    inner.wire_len = capacity;
+                    let out = (bytes, run.tokens, run.text, run.truncated);
+                    return Ok(out.into_pyobject(py)?.into_any().unbind());
+                }
+                Err(needed) if needed > capacity => {
+                    capacity = needed;
+                    inner.wire_len = needed;
+                    drop(bytes);
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        Err(raise_parsanol(
+            py,
+            "mask advance forced failed: unstable wire length".into(),
+        ))
+    }
+}
+
 #[pymethods]
 impl MaskSession {
     /// Open a mask session over an artifact entry and vocabulary: the
@@ -2410,6 +2513,25 @@ impl MaskSession {
         }
     }
 
+    /// The forced-token advance step (rs#1229): append `token`'s text to
+    /// the session's own prefix (`None` = the state at the current prefix),
+    /// then append the tokens the grammar forces — the vocabulary tokens
+    /// spelling the allowed set's longest common prefix (the forced
+    /// byte/char prefix) — until the next branching state or `max_forced`
+    /// forced tokens. Returns `(mask, forced_ids, forced_text, truncated)`:
+    /// the mask wire at the final state (the same bytes `advance` returns
+    /// at that prefix), the forced token ids in append order, the forced
+    /// text they cover, and whether the run stopped at `max_forced`.
+    #[pyo3(signature = (token=None, max_forced=256))]
+    fn advance_forced<'py>(
+        &self,
+        py: Python<'py>,
+        token: Option<&Bound<'py, PyAny>>,
+        max_forced: usize,
+    ) -> PyResult<Py<PyAny>> {
+        self.advance_forced_impl(py, token, max_forced)
+    }
+
     /// Release the engine session. Idempotent.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let (oracle, cached) = {
@@ -2481,6 +2603,21 @@ fn mask_advance<'py>(
 ) -> PyResult<Bound<'py, PyBytes>> {
     let session = session.try_borrow().map_err(PyErr::from)?;
     session.step_with_hint(py, token, None, true)
+}
+
+/// Advance a mask session with forced-token detection (rs#1229): thin
+/// wrapper over [`MaskSession::advance_forced`]. Returns
+/// `(mask, forced_ids, forced_text, truncated)`.
+#[pyfunction]
+#[pyo3(signature = (session, token=None, max_forced=256))]
+fn mask_advance_forced<'py>(
+    py: Python<'py>,
+    session: &Bound<'py, MaskSession>,
+    token: Option<&Bound<'py, PyAny>>,
+    max_forced: usize,
+) -> PyResult<Py<PyAny>> {
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.advance_forced_impl(py, token, max_forced)
 }
 
 /// Hand a handle the extension does not own (the cdylib's opaque pointer
@@ -3529,6 +3666,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(mask_open, module)?)?;
     module.add_function(wrap_pyfunction!(mask_step, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance, module)?)?;
+    module.add_function(wrap_pyfunction!(mask_advance_forced, module)?)?;
     module.add_function(wrap_pyfunction!(mask_step_dispatch, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance_dispatch, module)?)?;
     register_dispatch_entries(module)?;
