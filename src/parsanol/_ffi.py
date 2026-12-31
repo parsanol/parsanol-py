@@ -334,6 +334,8 @@ class NativeContext:
                             max_forced: int = 256):
         return _mask_advance_forced_python(handle, token, max_forced, context=self)
 
+    def mask_accepting(self, handle: MaskHandle) -> bool:
+        return _mask_accepting_python(handle, context=self)
 
     def mask_free(self, handle: MaskHandle) -> None:
         mask_free(handle, context=self)
@@ -1280,6 +1282,56 @@ def _mask_advance_forced_python(handle: MaskHandle, token: str | bytes | None = 
     return _mask_advance_forced_ctypes(handle, token, max_forced, context=context)
 
 
+def _mask_accepting_ctypes(handle: MaskHandle, *, context: NativeContext | None = None) -> bool:
+    """The ctypes path of `mask_accepting` (rs#1237): the cdylib's
+    `parsanol_mask_accepting` query — 1 when the session's current prefix
+    parses completely (the prefix of its latest step), 0 otherwise; a
+    negative return is a named engine refusal. Reached only for a handle
+    the compiled binding does not own (an integer ctypes handle)."""
+    if context is None:
+        lib = _lib or load()
+    else:
+        lib = context._lib or context.load()
+    fn = _typed_fn(lib, "parsanol_mask_accepting", [ctypes.c_void_p], ctypes.c_int)
+    if fn is None:
+        raise ParsanolError(
+            "the loaded libparsanol lacks parsanol_mask_accepting "
+            "(rs#1237 mask accepting ABI)"
+        )
+    rc = fn(ctypes.c_void_p(handle))
+    if rc < 0:
+        raise ParsanolError(
+            _last_error(context=context) or f"mask accepting failed (rc={rc})"
+        )
+    return bool(rc)
+
+
+def _mask_accepting_python(handle: MaskHandle, *, context: NativeContext | None = None) -> bool:
+    """Whether the session's current prefix parses completely (rs#1237):
+    the grammar's accepting state at the prefix of the session's latest
+    step (`mask_step`, `mask_advance`, `mask_advance_forced`, `mask_update`).
+    The step's own prefix parse already produced the verdict, so the query
+    runs no parse and costs nothing per step — the stop-token policy reads
+    it instead of re-parsing the prefix.
+
+    The compiled `parsanol._native` session answers through the engine's
+    Rust API (`mask_accepting`); any other handle takes the cdylib's
+    `parsanol_mask_accepting` path."""
+    native = _get_native()
+    if native is not None and type(handle) is native.MaskSession:
+        accepting = getattr(native, "mask_accepting", None)
+        if accepting is not None:
+            try:
+                return bool(accepting(handle))
+            except native.NativeError as error:
+                raise ParsanolError(str(error)) from None
+        raise ParsanolError(
+            "the loaded parsanol._native lacks mask_accepting "
+            "(rs#1237 mask accepting ABI)"
+        )
+    return _mask_accepting_ctypes(handle, context=context)
+
+
 def __getattr__(name: str):
     """Resolve the compiled-binding entries lazily (rs#1216).
 
@@ -1310,6 +1362,10 @@ def __getattr__(name: str):
     if name == "mask_advance_forced":
         fn = _mask_advance_forced_python
         globals()["mask_advance_forced"] = fn
+        return fn
+    if name == "mask_accepting":
+        fn = _mask_accepting_python
+        globals()["mask_accepting"] = fn
         return fn
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

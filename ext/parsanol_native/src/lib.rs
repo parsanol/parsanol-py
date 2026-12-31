@@ -2532,6 +2532,20 @@ impl MaskSession {
         self.advance_forced_impl(py, token, max_forced)
     }
 
+    /// Whether the session's current prefix parses completely (rs#1237):
+    /// the grammar's accepting state at the prefix of the session's latest
+    /// step (`step`, `advance`, `advance_forced`). The step's own prefix
+    /// parse already produced the verdict — the query runs no parse and
+    /// costs nothing per step, replacing the per-step prefix parse the
+    /// stop-token policy paid. A freshly opened session reports False.
+    fn accepting(&self, py: Python<'_>) -> PyResult<bool> {
+        let guard = self.inner.lock_py_attached(py);
+        match guard.oracle.as_ref() {
+            Some(oracle) => Ok(oracle.prefix_accepting()),
+            None => Err(raise_parsanol(py, "null mask handle or out pointer".into())),
+        }
+    }
+
     /// Release the engine session. Idempotent.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let (oracle, cached) = {
@@ -2618,6 +2632,14 @@ fn mask_advance_forced<'py>(
 ) -> PyResult<Py<PyAny>> {
     let session = session.try_borrow().map_err(PyErr::from)?;
     session.advance_forced_impl(py, token, max_forced)
+}
+
+/// Whether the session's current prefix parses completely (rs#1237):
+/// thin wrapper over [`MaskSession::accepting`].
+#[pyfunction]
+fn mask_accepting(py: Python<'_>, session: &Bound<'_, MaskSession>) -> PyResult<bool> {
+    let session = session.try_borrow().map_err(PyErr::from)?;
+    session.accepting(py)
 }
 
 /// Hand a handle the extension does not own (the cdylib's opaque pointer
@@ -3667,6 +3689,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(mask_step, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance_forced, module)?)?;
+    module.add_function(wrap_pyfunction!(mask_accepting, module)?)?;
     module.add_function(wrap_pyfunction!(mask_step_dispatch, module)?)?;
     module.add_function(wrap_pyfunction!(mask_advance_dispatch, module)?)?;
     register_dispatch_entries(module)?;
