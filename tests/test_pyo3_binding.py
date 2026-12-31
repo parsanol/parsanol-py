@@ -665,3 +665,59 @@ def test_the_binary_wire_matches_the_json_wire(monkeypatch) -> None:
     with monkeypatch.context() as patch:
         patch.setattr(_ffi, "_native", None)
         assert _ffi.failure_wire(grammar, "{") == compiled_wire
+
+
+def test_the_direct_vocab_list_matches_the_wire_path_on_awkward_inputs(
+    monkeypatch,
+) -> None:
+    """rs#1206: the compiled mask_open reads the (id, text) list directly;
+    every list outside the fast shape falls back to the JSON-wire path, and
+    the fast path's own answers (out-of-order ids, repeated texts, an empty
+    text, sparse ids, the error shapes) match the ctypes path exactly."""
+    require_native()
+    require_mask()
+    artifact = JSON_FIXTURE.read_text(encoding="utf-8")
+    prefixes = walk_prefixes()
+
+    def compiled_and_fallback(vocab):
+        handle = mask_open(artifact, ENTRY, vocab)
+        try:
+            compiled = [mask_step(handle, prefix) for prefix in prefixes]
+        finally:
+            mask_free(handle)
+        with monkeypatch.context() as patch:
+            patch.setattr(_ffi, "_native", None)
+            reference = mask_open(artifact, ENTRY, vocab)
+            try:
+                fallback = [mask_step(reference, prefix) for prefix in prefixes]
+            finally:
+                mask_free(reference)
+        return compiled, fallback
+
+    # Out-of-order ids, repeated texts, an empty text, sparse ids.
+    awkward = [(5, "e"), (2, "b"), (9, "a"), (3, ""), (7, "{"), (11, '"'),
+               (13, "zz000001"), (21, "zz000001")]
+    compiled, fallback = compiled_and_fallback(awkward)
+    assert compiled == fallback
+    # A non-tuple pair and a non-str text take the wire path; their answers
+    # and refusals stay the ctypes path's.
+    compiled, fallback = compiled_and_fallback([[1, "{"], [2, "}"]])
+    assert compiled == fallback
+    for bad in ([(1, b"bytes")], [(1, "a", "b")], [("x", "a")], [(1, 2)]):
+        with pytest.raises(Exception) as compiled_error:
+            mask_open(artifact, ENTRY, bad)
+        with monkeypatch.context() as patch:
+            patch.setattr(_ffi, "_native", None)
+            with pytest.raises(Exception) as fallback_error:
+                mask_open(artifact, ENTRY, bad)
+        assert type(compiled_error.value) is type(fallback_error.value)
+        assert str(compiled_error.value) == str(fallback_error.value)
+    # Negative and beyond-u64 ids are the engine's wire refusals.
+    for bad in ([(1, "a"), (-2, "b")], [(1, "a"), (2**64, "b")]):
+        with pytest.raises(ParsanolError) as compiled_error:
+            mask_open(artifact, ENTRY, bad)
+        with monkeypatch.context() as patch:
+            patch.setattr(_ffi, "_native", None)
+            with pytest.raises(ParsanolError) as fallback_error:
+                mask_open(artifact, ENTRY, bad)
+        assert str(compiled_error.value) == str(fallback_error.value)
