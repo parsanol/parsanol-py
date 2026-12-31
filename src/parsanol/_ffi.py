@@ -962,7 +962,9 @@ def mask_open(artifact_json: str, entry: str | None = None,
     failure (bad checksum, unknown entry, bad vocabulary).
 
     With the compiled binding loaded the handle is a native session
-    object (steps run in-process, no ctypes round trip); otherwise it is
+    object (steps run in-process, no ctypes round trip) and the
+    vocabulary list is read directly by the extension — the JSON wire is
+    only built for the ctypes path (rs#1206); otherwise the handle is
     the cdylib's opaque pointer integer.
     """
     lib = context.load() if context is not None else load()
@@ -971,6 +973,27 @@ def mask_open(artifact_json: str, entry: str | None = None,
             "the loaded libparsanol lacks parsanol_mask_open (rs#530 mask ABI)"
         )
     version = context._version if context is not None else _version
+    if (
+        _native_eligible(context, version)
+        and type(artifact_json) is str
+        and (entry is None or type(entry) is str)
+        and (vocab is None or type(vocab) is list)
+    ):
+        # The compiled binding's direct vocabulary-list open (rs#1206):
+        # the (id, text) list is handed over as-is, no JSON wire built in
+        # Python and parsed back in the engine. An older extension (or a
+        # list outside the fast shape — `_VocabFallback`) takes the wire
+        # path below unchanged.
+        native = _get_native()
+        open_direct = getattr(native, "mask_open", None)
+        fallback = getattr(native, "_VocabFallback", None)
+        if open_direct is not None and fallback is not None:
+            try:
+                return open_direct(artifact_json, entry, vocab, None)
+            except fallback:
+                pass
+            except native.NativeError as error:
+                raise ParsanolError(str(error)) from None
     vocab_wire = _vocab_wire_text(vocab)
     if _native_eligible(context, version):
         native = _get_native()

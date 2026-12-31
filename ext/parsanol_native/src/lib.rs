@@ -48,9 +48,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use parsanol::constrain::SessionOracle;
+use parsanol::constrain::{SessionOracle, Token};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyTypeError};
+use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::sync::MutexExt;
@@ -89,6 +89,13 @@ unsafe extern "C" {
 }
 
 create_exception!(_native, NativeError, PyException);
+
+// Raised by the mask-open vocabulary fast path when the list is outside
+// its shape (an item that is not a 2-tuple, a non-`str` text, a string the
+// running interpreter cannot hand out as UTF-8): `_ffi.mask_open` catches
+// it and re-runs the wire path, whose behavior is unchanged for every
+// other input (rs#1206).
+create_exception!(_native, VocabFallback, PyException);
 
 /// The runtime's public error class: every engine refusal surfaces as
 /// `parsanol._ffi.ParsanolError`, exactly like the ctypes binding's.
@@ -1889,32 +1896,163 @@ fn py_string_owned(py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<Strin
     String::from_utf8(raw.to_vec()).map_err(|_| NativeError::new_err("argument is not valid UTF-8"))
 }
 
+/// The mask session's vocabulary as the engine's `Token` list, read
+/// straight off the Python list of `(id, text)` pairs (rs#1206): the
+/// compiled binding's fast path, which skips building and re-parsing the
+/// JSON vocabulary wire (at 128k tokens the Python `json.dumps` plus the
+/// engine's wire decode cost more than the whole session open).
+///
+/// The validation and error types are `_ffi._vocab_wire_text`'s: an empty
+/// list raises `ValueError`, a non-int (or bool) id `TypeError`, a
+/// repeated id `ValueError` naming the id. Any item outside the fast
+/// shape raises `VocabFallback`, and `_ffi.mask_open` re-runs the wire
+/// path unchanged for it.
+fn vocab_list_to_tokens(py: Python<'_>, vocab: &Bound<'_, PyAny>) -> PyResult<Vec<Token>> {
+    let list = vocab.as_ptr();
+    let length = unsafe { ffi::PyList_Size(list) };
+    if length < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    if length == 0 {
+        return Err(PyValueError::new_err(
+            "vocab must be a non-empty list of (id, text) pairs",
+        ));
+    }
+    let utf8 = utf8_and_size();
+    let mut tokens: Vec<Token> = Vec::with_capacity(length as usize);
+    let mut strictly_increasing = true;
+    let mut previous: Option<u64> = None;
+    for index in 0..length {
+        let item = unsafe { ffi::PyList_GetItem(list, index) };
+        if item.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        // The pair shape `(id, text)` is a 2-tuple; anything else unpacks
+        // through Python in the wire path (its errors stay Python's).
+        if unsafe { ffi::PyTuple_Check(item) } == 0 || unsafe { ffi::PyTuple_Size(item) } != 2 {
+            return Err(VocabFallback::new_err("vocab item is not a 2-tuple"));
+        }
+        let id_object = unsafe { ffi::PyTuple_GetItem(item, 0) };
+        let text_object = unsafe { ffi::PyTuple_GetItem(item, 1) };
+        if id_object.is_null() || text_object.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        if unsafe { ffi::PyBool_Check(id_object) } != 0
+            || unsafe { ffi::PyLong_Check(id_object) } == 0
+        {
+            return Err(PyTypeError::new_err("vocab ids must be ints"));
+        }
+        let id = unsafe { ffi::PyLong_AsUnsignedLongLong(id_object) };
+        if id == u64::MAX && !unsafe { ffi::PyErr_Occurred() }.is_null() {
+            unsafe { ffi::PyErr_Clear() };
+            // Negative or beyond u64: the engine's wire decode refuses it
+            // with the same message.
+            return Err(raise_parsanol(
+                py,
+                format!("vocabulary[{index}] lacks a u64 \"id\""),
+            ));
+        }
+        if unsafe { ffi::PyUnicode_Check(text_object) } == 0 {
+            return Err(VocabFallback::new_err("vocab text is not a str"));
+        }
+        let Some(as_utf8) = utf8 else {
+            return Err(VocabFallback::new_err("no PyUnicode_AsUTF8AndSize"));
+        };
+        let mut size: ffi::Py_ssize_t = 0;
+        let pointer = unsafe { as_utf8(text_object, &mut size) };
+        if pointer.is_null() {
+            unsafe { ffi::PyErr_Clear() };
+            return Err(VocabFallback::new_err("vocab text is not UTF-8 encodable"));
+        }
+        // SAFETY: `PyUnicode_AsUTF8AndSize` returns UTF-8, and the buffer
+        // belongs to `text_object`, alive for the whole call.
+        let raw = unsafe { std::slice::from_raw_parts(pointer as *const u8, size as usize) };
+        let Ok(text) = std::str::from_utf8(raw) else {
+            return Err(VocabFallback::new_err("vocab text is not UTF-8"));
+        };
+        if let Some(prev) = previous {
+            if id <= prev {
+                strictly_increasing = false;
+            }
+        }
+        previous = Some(id);
+        tokens.push(Token {
+            id,
+            text: text.to_owned(),
+        });
+    }
+    // A strictly increasing id run is sorted and duplicate-free already;
+    // anything else takes the wire path's two passes: refuse the first
+    // repeated id (input order, as the Python validation did), else sort.
+    if !strictly_increasing {
+        let mut seen = std::collections::HashSet::with_capacity(tokens.len());
+        for token in &tokens {
+            if !seen.insert(token.id) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate token id {} in vocab",
+                    token.id
+                )));
+            }
+        }
+        tokens.sort_by_key(|token| token.id);
+    }
+    Ok(tokens)
+}
+
+/// The vocabulary `_native.mask_open` takes: the JSON wire (a `str`; the
+/// C ABI's vocabulary format, `None` derives the artifact's terminals) or
+/// the Python list of `(id, text)` pairs (rs#1206).
+enum SessionVocab {
+    Wire(Option<String>),
+    Tokens(Vec<Token>),
+}
+
 fn open_mask_session<'py>(
     py: Python<'py>,
     artifact_json: &Bound<'py, PyString>,
     entry: Option<&Bound<'py, PyString>>,
-    vocab_json: Option<&Bound<'py, PyString>>,
-    wire_len: Option<usize>,
+    vocab: Option<&Bound<'py, PyAny>>,
+    _wire_len: Option<usize>,
 ) -> PyResult<MaskSession> {
     let artifact = py_string_owned(py, artifact_json)?;
     let entry = match entry {
         Some(text) => Some(py_string_owned(py, text)?),
         None => None,
     };
-    let vocab = match vocab_json {
-        Some(text) => Some(py_string_owned(py, text)?),
-        None => None,
+    let vocab = match vocab {
+        None => SessionVocab::Wire(None),
+        Some(obj) => {
+            if let Ok(text) = obj.cast::<PyString>() {
+                SessionVocab::Wire(Some(py_string_owned(py, text)?))
+            } else if unsafe { ffi::PyList_Check(obj.as_ptr()) } != 0 {
+                SessionVocab::Tokens(vocab_list_to_tokens(py, obj)?)
+            } else {
+                return Err(PyTypeError::new_err(
+                    "vocab must be a JSON wire str or a list of (id, text) pairs",
+                ));
+            }
+        }
     };
     // Opening decodes the artifact and builds the token trie: seconds at
     // 128k tokens, so the GIL is released for the whole call (ctypes did
     // the same).
-    let oracle =
-        py.detach(move || SessionOracle::open_wire(&artifact, entry.as_deref(), vocab.as_deref()));
+    let oracle = match vocab {
+        SessionVocab::Wire(text) => py.detach(move || {
+            SessionOracle::open_wire(&artifact, entry.as_deref(), text.as_deref())
+        }),
+        SessionVocab::Tokens(tokens) => py.detach(move || {
+            SessionOracle::open_with_vocab(&artifact, entry.as_deref(), tokens)
+        }),
+    };
     let oracle = oracle.map_err(|message| raise_parsanol(py, message))?;
+    // The wire length is a property of the opened session's trie (one u32
+    // word per 32 token ids up to the largest id): exact for every
+    // vocabulary, derived or given (rs#1206: no hint needed).
+    let wire_len = oracle.wire_len();
     Ok(MaskSession {
         inner: Mutex::new(MaskInner {
             oracle: Some(oracle),
-            wire_len: wire_len.unwrap_or(0),
+            wire_len,
         }),
     })
 }
@@ -2048,16 +2186,16 @@ impl MaskSession {
 
 #[pymethods]
 impl MaskSession {
-    /// Open a mask session over an artifact entry and vocabulary wire.
-    /// (`_ffi.mask_open` passes a wire-length hint through the module
-    /// function below; this entry sizes the wire on the first step.)
+    /// Open a mask session over an artifact entry and vocabulary: the
+    /// JSON wire str (`vocab_json`, `None` derives the artifact's
+    /// terminals) or a Python list of `(id, text)` pairs.
     #[staticmethod]
     #[pyo3(signature = (artifact_json, entry=None, vocab_json=None))]
     fn open<'py>(
         py: Python<'py>,
         artifact_json: &Bound<'py, PyString>,
         entry: Option<&Bound<'py, PyString>>,
-        vocab_json: Option<&Bound<'py, PyString>>,
+        vocab_json: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<MaskSession> {
         open_mask_session(py, artifact_json, entry, vocab_json, None)
     }
@@ -2110,7 +2248,7 @@ fn mask_open<'py>(
     py: Python<'py>,
     artifact_json: &Bound<'py, PyString>,
     entry: Option<&Bound<'py, PyString>>,
-    vocab_json: Option<&Bound<'py, PyString>>,
+    vocab_json: Option<&Bound<'py, PyAny>>,
     wire_len: Option<usize>,
 ) -> PyResult<MaskSession> {
     open_mask_session(py, artifact_json, entry, vocab_json, wire_len)
@@ -3176,6 +3314,7 @@ impl Drop for VmSession {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
     module.add("NativeError", py.get_type::<NativeError>())?;
+    module.add("_VocabFallback", py.get_type::<VocabFallback>())?;
     module.add_class::<MaskSession>()?;
     module.add_class::<PackedArtifact>()?;
     module.add_class::<VmSession>()?;
