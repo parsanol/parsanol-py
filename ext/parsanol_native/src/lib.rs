@@ -48,7 +48,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use parsanol::constrain::{SessionOracle, Token};
+use parsanol::constrain::{MaskWireUpdate, SessionOracle, Token};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::ffi;
@@ -1860,6 +1860,23 @@ impl PackedArtifact {
 // Mask session
 // ---------------------------------------------------------------------------
 
+/// An owned CPython reference to the cached wire `bytes` (rs#1207).
+///
+/// Kept as a raw pointer rather than a `Py<PyBytes>`: the fastcall step
+/// entry holds the GIL without a PyO3 attach guard, so dropping a `Py<T>`
+/// there would be deferred to PyO3's reference pool — which only drains on
+/// an attach, and the fastcall path never attaches. The fastcall path
+/// therefore replaces the reference with a direct `Py_INCREF`/`Py_DECREF`
+/// pair under the GIL; `MaskSession::close` and the session's `Drop` do the
+/// same under a proper attach.
+struct CachedBytes(*mut ffi::PyObject);
+
+// SAFETY: the pointer is an owned CPython reference, only reached through
+// the session's `Mutex<MaskInner>` (so never concurrently), and every
+// release happens on a thread holding the GIL (`MaskSession::close` and
+// `Drop` through `Python::try_attach`).
+unsafe impl Send for CachedBytes {}
+
 struct MaskInner {
     /// The engine session (rs#1168 floor): the compiled binding owns the
     /// `SessionOracle` itself and calls the engine's Rust step entries
@@ -1867,6 +1884,27 @@ struct MaskInner {
     /// no engine-side mutex in the step path. `None` once closed.
     oracle: Option<SessionOracle>,
     wire_len: usize,
+    /// The bytes object of the last wire handed out on the tracked path
+    /// (rs#1207): an unchanged mask returns this same immutable object
+    /// instead of allocating and zero-filling a fresh vocabulary-sized
+    /// buffer. Cleared by any direct-path step.
+    last_wire: Option<CachedBytes>,
+    /// Whether the session is on the engine's tracked sparse-wire path
+    /// (rs#1207). Once the engine reports `Untracked` (its masks spread
+    /// past the sparse-tracking limit) the session stays on the direct
+    /// path, exactly as the engine does.
+    tracked: bool,
+}
+
+impl MaskInner {
+    /// Release the cached wire reference. Callers hold the GIL.
+    #[inline]
+    fn clear_cached_wire(&mut self) {
+        if let Some(CachedBytes(pointer)) = self.last_wire.take() {
+            // SAFETY: `pointer` is an owned reference and the GIL is held.
+            unsafe { ffi::Py_DECREF(pointer) };
+        }
+    }
 }
 
 /// A constrained-decoding mask session over one artifact entry and
@@ -2053,6 +2091,8 @@ fn open_mask_session<'py>(
         inner: Mutex::new(MaskInner {
             oracle: Some(oracle),
             wire_len,
+            last_wire: None,
+            tracked: true,
         }),
     })
 }
@@ -2134,7 +2174,92 @@ impl MaskSession {
                 ));
             }
             inner.wire_len = needed;
+            inner.clear_cached_wire();
         }
+        // The tracked sparse-wire path (rs#1207): the engine computes the
+        // mask without materialising the wire and reports whether it
+        // differs from the previous tracked step's wire. An unchanged mask
+        // returns the bytes object already handed out (bytes is immutable:
+        // equal content is the same value), skipping the allocation and
+        // the vocabulary-wide zero-fill; a changed mask is written straight
+        // into a fresh bytes buffer (zeroes plus the nonzero words only).
+        // Once the engine's masks are too dense to track it answers
+        // `Untracked` without computing the step, and the session takes the
+        // direct path below for this and the following steps.
+        if inner.tracked {
+            let outcome = {
+                let oracle = inner.oracle.as_mut().expect("checked non-null handle");
+                if advance {
+                    oracle.mask_advance_wire_update(text)
+                } else {
+                    oracle.mask_for_wire_update(text)
+                }
+            };
+            match outcome {
+                MaskWireUpdate::Unchanged => {
+                    if let Some(CachedBytes(pointer)) = inner.last_wire.as_ref() {
+                        let pointer = *pointer;
+                        // SAFETY: `pointer` is an owned reference to a bytes
+                        // object; the GIL is held; the new reference is
+                        // adopted by the returned `Bound`.
+                        unsafe { ffi::Py_INCREF(pointer) };
+                        let bytes: Bound<'py, PyBytes> = unsafe {
+                            Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>()
+                        };
+                        return Ok(bytes);
+                    }
+                    // No cached object (only possible if a direct step
+                    // cleared it, which also invalidates the engine's
+                    // comparison): materialise the tracked wire below.
+                }
+                MaskWireUpdate::Changed => {}
+                MaskWireUpdate::Untracked => {
+                    inner.tracked = false;
+                    inner.clear_cached_wire();
+                }
+            }
+            if inner.tracked {
+                let capacity = inner.wire_len;
+                // The fresh buffer is uninitialised; `write_mask_wire`
+                // zeroes it and writes the mask's nonzero words in place.
+                let pointer = unsafe {
+                    ffi::PyBytes_FromStringAndSize(ptr::null(), capacity as ffi::Py_ssize_t)
+                };
+                if pointer.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                // SAFETY: a fresh owned reference to a bytes object of
+                // `capacity` bytes; the engine writes the whole wire before
+                // the object is exposed to Python.
+                let bytes: Bound<'py, PyBytes> =
+                    unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
+                let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
+                let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+                let needed = {
+                    let oracle = inner.oracle.as_ref().expect("checked non-null handle");
+                    oracle.write_mask_wire(slice)
+                };
+                if needed != capacity {
+                    drop(bytes);
+                    return Err(raise_parsanol(
+                        py,
+                        "mask step failed: unstable wire length".into(),
+                    ));
+                }
+                let cached = bytes.as_ptr();
+                // SAFETY: the GIL is held and `cached` is a live bytes
+                // object: the cache takes its own reference, and the
+                // previous cached reference is released directly.
+                unsafe { ffi::Py_INCREF(cached) };
+                if let Some(CachedBytes(old)) =
+                    inner.last_wire.replace(CachedBytes(cached))
+                {
+                    unsafe { ffi::Py_DECREF(old) };
+                }
+                return Ok(bytes);
+            }
+        }
+        inner.clear_cached_wire();
         let mut capacity = inner.wire_len;
         for _ in 0..3 {
             // The wire buffer is `PyBytes_FromStringAndSize(NULL, n)`: the C
@@ -2224,10 +2349,17 @@ impl MaskSession {
 
     /// Release the engine session. Idempotent.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let oracle = {
+        let (oracle, cached) = {
             let mut guard = self.inner.lock_py_attached(py);
-            guard.oracle.take()
+            (guard.oracle.take(), guard.last_wire.take())
         };
+        // The interpreter is attached here: release the cached bytes
+        // reference directly.
+        if let Some(CachedBytes(pointer)) = cached {
+            // SAFETY: `pointer` is an owned reference and `py` guarantees
+            // the thread is attached.
+            unsafe { ffi::Py_DECREF(pointer) };
+        }
         if let Some(oracle) = oracle {
             py.detach(move || drop(oracle));
         }
@@ -2237,7 +2369,18 @@ impl MaskSession {
 
 impl Drop for MaskSession {
     fn drop(&mut self) {
-        drop(self.inner.get_mut().oracle.take());
+        let inner = self.inner.get_mut();
+        drop(inner.oracle.take());
+        if let Some(CachedBytes(pointer)) = inner.last_wire.take() {
+            // Release under a proper attach; if the interpreter can no
+            // longer be attached (finalizing), the reference is left for
+            // the interpreter's teardown.
+            Python::try_attach(|_| {
+                // SAFETY: the thread is attached to the interpreter and
+                // `pointer` is an owned reference.
+                unsafe { ffi::Py_DECREF(pointer) };
+            });
+        }
     }
 }
 
