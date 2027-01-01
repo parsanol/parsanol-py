@@ -1539,6 +1539,15 @@ def mask_free(handle: MaskHandle, *, context: NativeContext | None = None) -> No
             "the loaded libparsanol lacks parsanol_mask_free (rs#530 mask ABI)"
         )
     free(ctypes.c_void_p(handle))
+    # The allocator can hand a freed handle's address to the next
+    # mask_open: drop every thread's cached stepper/advancer/buffer entry
+    # for this (library, handle) so the new handle never inherits them.
+    # A freed handle must never be stepped again.
+    lib_id = id(lib)
+    for cache in (_MASK_BUFFERS, _MASK_STEPPERS, _MASK_ADVANCERS):
+        for key in [key for key in list(cache)
+                    if key[0] == lib_id and key[1] == handle]:
+            cache.pop(key, None)
 
 
 # The canonical gate and the reverse writer (engine >= 1.8.1): RFC 8785 and
