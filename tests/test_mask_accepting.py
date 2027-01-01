@@ -81,6 +81,19 @@ def require_accepting() -> None:
         pytest.skip("the loaded libparsanol lacks the rs#1237 mask accepting ABI")
 
 
+def _drop_mask_cache(handle) -> None:
+    """Drop the ctypes binding's per-(lib, handle, thread) stepper/buffer
+    entries for a freed ctypes handle, so a later handle reusing the
+    address never inherits them (test_mask_step_diet pins the cache)."""
+    if type(handle) is not int:
+        return
+    lib = _ffi.load()
+    for key in [key for key in list(_ffi._MASK_BUFFERS)
+                if key[0] == id(lib) and key[1] == handle]:
+        _ffi._MASK_BUFFERS.pop(key, None)
+        _ffi._MASK_STEPPERS.pop(key, None)
+
+
 def accepts(artifact_text: str, entry: str, prefix: str) -> bool:
     """The full-prefix parse the adapters used as the accepting probe."""
     artifact = PargArtifact(artifact_text)
@@ -126,6 +139,7 @@ def test_accepting_tracks_the_prefix_and_matches_a_full_parse() -> None:
         assert mask_accepting(handle) is False
     finally:
         mask_free(handle)
+        _drop_mask_cache(handle)
 
 
 def test_accepting_after_advance_and_forced_steps() -> None:
@@ -140,6 +154,7 @@ def test_accepting_after_advance_and_forced_steps() -> None:
         assert mask_accepting(handle) is True
     finally:
         mask_free(handle)
+        _drop_mask_cache(handle)
 
     # The forced-token step leaves the verdict at the state it ended on:
     # the forced closing brace completes the document.
@@ -163,6 +178,7 @@ def test_accepting_after_advance_and_forced_steps() -> None:
         assert mask_accepting(forced) is True
     finally:
         mask_free(forced)
+        _drop_mask_cache(forced)
 
 
 def test_the_compiled_path_matches_the_ctypes_path(monkeypatch) -> None:
@@ -182,6 +198,7 @@ def test_the_compiled_path_matches_the_ctypes_path(monkeypatch) -> None:
                 results.append((mask_accepting(handle), mask_step(handle, prefix)))
         finally:
             mask_free(handle)
+            _drop_mask_cache(handle)
     handle = mask_open(artifact, JSON_ENTRY, JSON_VOCAB)
     try:
         assert type(handle) is not int, "the compiled MaskSession is expected"
@@ -190,6 +207,7 @@ def test_the_compiled_path_matches_the_ctypes_path(monkeypatch) -> None:
             assert (mask_accepting(handle), step_wire) == expected, prefix
     finally:
         mask_free(handle)
+        _drop_mask_cache(handle)
 
 
 def _invalid_regex_artifact() -> str:
@@ -233,3 +251,4 @@ def test_invalid_regex_is_rejected_at_mask_open(monkeypatch) -> None:
         assert any(mask_step(handle, ""))
     finally:
         mask_free(handle)
+        _drop_mask_cache(handle)
