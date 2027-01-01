@@ -64,7 +64,7 @@ Official `constrained_decode_bench.py` (wall, median of 28 steps per leg,
 loaded host ~159): 32k 1.50 / 3.00 / 2.21 µs, 128k 2.04 / 1.79 / 2.46 µs
 (baseline 1.8.36.0 receipt: 1.58 min 32k, 2.04 min 128k). The ≤ 1.0 / ≤ 1.3
 boxes of rs#1168 are not met on this host; the receipt of record is
-`parsanol-rs` `benchmarks/sota/results/2026-12-30-mask-advance-contract.md`.
+`parsanol-rs` `benchmarks/published/results/2026-12-30-mask-advance-contract.md`.
 
 ## Tests
 

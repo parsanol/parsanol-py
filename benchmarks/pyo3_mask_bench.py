@@ -1,6 +1,6 @@
 """The constrained-decoding mask cell: compiled PyO3 session vs ctypes.
 
-Mirrors the official `parsanol-rs/benchmarks/sota/constrained_decode_bench.py`
+Mirrors the official `parsanol-rs/benchmarks/published/constrained_decode_bench.py`
 parsanol cell (`bench_parsanol`): the same deterministic vocabulary
 (256 single-byte tokens + json-inert fillers), the same document and
 byte trajectory, the same `mask_open` / `mask_step` / `mask_free` calls

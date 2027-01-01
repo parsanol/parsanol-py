@@ -82,7 +82,7 @@ Reading:
 ## The mask cell — 32k and 128k
 
 `benchmarks/pyo3_mask_bench.py` mirrors the official
-`parsanol-rs/benchmarks/sota/constrained_decode_bench.py` parsanol cell:
+`parsanol-rs/benchmarks/published/constrained_decode_bench.py` parsanol cell:
 the same `DOC`, the same deterministic vocabulary (256 single-byte
 tokens + `zz%06d` fillers), 28 steps, `NativeContext()`,
 `mask_open`/`mask_step`/`mask_free`, median-of-steps µs/token. Sessions
@@ -119,7 +119,7 @@ wrapper is ~0.1 µs).
 
 ### The official harness
 
-`parsanol-rs/benchmarks/sota/constrained_decode_bench.py` (default
+`parsanol-rs/benchmarks/published/constrained_decode_bench.py` (default
 `json-artifact.json`, per-engine subprocess with RSS isolation).
 
 | vocab | binding | mask µs/token | compile | peak RSS |
@@ -182,8 +182,8 @@ PYTHONPATH=src python benchmarks/pyo3_mask_bench.py --vocab-size 32768  --sessio
 PYTHONPATH=src python benchmarks/pyo3_mask_bench.py --vocab-size 131072 --sessions 6
 
 # the official mask harness (parsanol-rs checkout)
-PYTHONPATH=src python ../parsanol-rs/benchmarks/sota/constrained_decode_bench.py \
+PYTHONPATH=src python ../parsanol-rs/benchmarks/published/constrained_decode_bench.py \
   --vocab-size 32768 --steps 28
-PYTHONPATH=src python ../parsanol-rs/benchmarks/sota/constrained_decode_bench.py \
+PYTHONPATH=src python ../parsanol-rs/benchmarks/published/constrained_decode_bench.py \
   --vocab-size 131072 --steps 28
 ```
