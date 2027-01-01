@@ -2,7 +2,7 @@
 
 Issue `parsanol/parsanol-rs#1172` (the Python side of the engine's binary
 `PSW1` shaped-tree wire; the engine receipt is
-`parsanol-rs/benchmarks/sota/results/2026-12-30-shaped-wire-floor.md`).
+`parsanol-rs/benchmarks/published/results/2026-12-30-shaped-wire-floor.md`).
 
 Runtime: the `feat/pyo3-shared-wire-1172` tree at engine 1.8.36 with the
 engine branch `feat/shaped-wire-floor-1172` overlaid into `tmp/engine`
