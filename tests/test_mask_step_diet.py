@@ -229,6 +229,38 @@ def test_each_thread_steps_its_own_buffer() -> None:
             _ffi._MASK_STEPPERS.pop(key, None)
 
 
+def test_mask_free_drops_the_cache_entries_of_every_thread() -> None:
+    """A freed ctypes handle leaves no (library, handle, thread) cache
+    entry behind. Handles are opaque pointers: the allocator can hand a
+    freed handle's address to the next mask_open, and a stale main-thread
+    entry then shows up as a fourth key in a three-thread test
+    (test_each_thread_steps_its_own_buffer failed 4 == 3 on windows-2022
+    and qemu-armv7l)."""
+    require_mask()
+    artifact = JSON.read_text(encoding="utf-8")
+    lib = _ffi.load()
+    handle = mask_open(artifact, ENTRY, bench_vocab(2048))
+    barrier = threading.Barrier(2)
+
+    def worker() -> None:
+        barrier.wait()
+        mask_step(handle, "{")
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    mask_step(handle, "{")
+    matching = [key for key in _ffi._MASK_BUFFERS
+                if key[0] == id(lib) and key[1] == handle]
+    assert len(matching) == 3, matching
+    mask_free(handle)
+    for cache in (_ffi._MASK_BUFFERS, _ffi._MASK_STEPPERS, _ffi._MASK_ADVANCERS):
+        assert [key for key in cache
+                if key[0] == id(lib) and key[1] == handle] == []
+
+
 def test_an_evicted_or_replaced_buffer_entry_is_adopted() -> None:
     """The buffer store stays authoritative: an evicted entry is
     recreated, a caller-swapped wider buffer is adopted (and keeps the
