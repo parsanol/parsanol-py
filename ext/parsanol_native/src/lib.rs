@@ -2162,11 +2162,15 @@ impl MaskSession {
             // length only; on the advance path it does not move the prefix
             // (rs#1168).
             let oracle = inner.oracle.as_mut().expect("checked non-null handle");
-            let needed = if advance {
-                oracle.mask_advance_into(text, &mut [])
-            } else {
-                oracle.mask_for_wire_into(text, &mut [])
-            };
+            // The sizing call is pure engine work: release the interpreter
+            // (py#205), as every engine step below does.
+            let needed = py.detach(|| {
+                if advance {
+                    oracle.mask_advance_into(text, &mut [])
+                } else {
+                    oracle.mask_for_wire_into(text, &mut [])
+                }
+            });
             if needed == 0 {
                 return Err(raise_parsanol(
                     py,
@@ -2189,11 +2193,16 @@ impl MaskSession {
         if inner.tracked {
             let outcome = {
                 let oracle = inner.oracle.as_mut().expect("checked non-null handle");
-                if advance {
-                    oracle.mask_advance_wire_update(text)
-                } else {
-                    oracle.mask_for_wire_update(text)
-                }
+                // The mask build is pure engine work over the session prefix:
+                // release the interpreter so other Python threads run while
+                // separate sessions step in parallel (py#205).
+                py.detach(|| {
+                    if advance {
+                        oracle.mask_advance_wire_update(text)
+                    } else {
+                        oracle.mask_for_wire_update(text)
+                    }
+                })
             };
             match outcome {
                 MaskWireUpdate::Unchanged => {
@@ -2234,10 +2243,21 @@ impl MaskSession {
                 let bytes: Bound<'py, PyBytes> =
                     unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
                 let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
-                let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+                let buffer_address = buffer as usize;
                 let needed = {
                     let oracle = inner.oracle.as_ref().expect("checked non-null handle");
-                    oracle.write_mask_wire(slice)
+                    // The wire write fills the fresh bytes buffer (owned by
+                    // this frame, not yet exposed to Python) in pure engine
+                    // work: release the interpreter (py#205).
+                    py.detach(move || {
+                        // SAFETY: `buffer_address` points into the live
+                        // `bytes` object held by this frame; no other thread
+                        // can reach the unexposed object.
+                        let slice = unsafe {
+                            std::slice::from_raw_parts_mut(buffer_address as *mut u8, capacity)
+                        };
+                        oracle.write_mask_wire(slice)
+                    })
                 };
                 if needed != capacity {
                     drop(bytes);
@@ -2277,14 +2297,24 @@ impl MaskSession {
             let bytes: Bound<'py, PyBytes> =
                 unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
             let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
-            let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+            let buffer_address = buffer as usize;
             let needed = {
                 let oracle = inner.oracle.as_mut().expect("checked non-null handle");
-                if advance {
-                    oracle.mask_advance_into(text, slice)
-                } else {
-                    oracle.mask_for_wire_into(text, slice)
-                }
+                // The mask build and direct wire write are pure engine work
+                // into the fresh bytes buffer: release the interpreter
+                // (py#205).
+                py.detach(move || {
+                    // SAFETY: `buffer_address` points into the live `bytes`
+                    // object held by this frame, not yet exposed to Python.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(buffer_address as *mut u8, capacity)
+                    };
+                    if advance {
+                        oracle.mask_advance_into(text, slice)
+                    } else {
+                        oracle.mask_for_wire_into(text, slice)
+                    }
+                })
             };
             if needed == capacity {
                 inner.wire_len = capacity;
@@ -2385,10 +2415,20 @@ impl MaskSession {
             let bytes: Bound<'py, PyBytes> =
                 unsafe { Bound::from_owned_ptr(py, pointer).cast_into_unchecked::<PyBytes>() };
             let buffer = unsafe { ffi::PyBytes_AsString(pointer) } as *mut u8;
-            let slice = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+            let buffer_address = buffer as usize;
             let result = {
                 let oracle = inner.oracle.as_mut().expect("checked non-null handle");
-                oracle.mask_advance_forced_into(text, max_forced, slice)
+                // The forced run computes the mask and prefixes in pure
+                // engine work into the fresh bytes buffer: release the
+                // interpreter (py#205).
+                py.detach(move || {
+                    // SAFETY: `buffer_address` points into the live `bytes`
+                    // object held by this frame, not yet exposed to Python.
+                    let slice = unsafe {
+                        std::slice::from_raw_parts_mut(buffer_address as *mut u8, capacity)
+                    };
+                    oracle.mask_advance_forced_into(text, max_forced, slice)
+                })
             };
             match result {
                 Ok(run) => {

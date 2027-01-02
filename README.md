@@ -229,13 +229,21 @@ fresh parse. Measurements, host load and the decomposition:
 On a **free-threaded CPython** (3.14t) the PyO3 module declares
 `gil_used = false` (`Py_MOD_GIL_NOT_USED`): importing it leaves the GIL
 disabled, and separate parse calls and mask sessions scale across four
-threads (**3.07× parse, 3.68× mask** in the receipt) where the GIL build
-serializes the mask steps. A free-threaded
+threads (**3.07× parse, 3.68× mask** in the receipt). A free-threaded
 build has its own ABI: `vendor_engine.sh` stages the version-specific
 `_native.cpython-314t-<platform>.so` when it is built with a free-threaded
 interpreter, and `ci.yml` has a 3.14t leg. The published abi3 wheels are
 built for the GIL ABI and do not load on free-threaded builds — shipping
 free-threaded wheels is a separate `wheels.yml` matrix.
+
+On GIL builds the compiled mask step releases the GIL around the engine
+work too (parsanol-py#205): separate `MaskSession` handles stepped from
+four threads scale **3.1–3.2×** against **1.0×** on the previous binding,
+at a per-step cost of **+12 ns** on the cached-wire reuse path (a ~195 ns
+step), within run-to-run noise on a changed-wire step, and **+10 ns** on
+the incremental `mask_advance`, with the wire byte-identical.
+Measurements and the GIL-release tests:
+[benchmarks/receipts/2026-01-02-mask-step-gil.md](benchmarks/receipts/2026-01-02-mask-step-gil.md).
 
 ## Choosing parsanol as the backend
 
