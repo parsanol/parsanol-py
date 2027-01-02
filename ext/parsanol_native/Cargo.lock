@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "parsanol"
-version = "1.8.44"
+version = "1.8.45"
 dependencies = [
  "ahash",
  "getrandom 0.3.4",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "parsanol-derive"
-version = "1.8.44"
+version = "1.8.45"
 dependencies = [
  "proc-macro2",
  "quote",
